@@ -131,6 +131,7 @@ jobs:
       - name: Collect Release artifacts
         run: |
           set -e
+          shopt -s nullglob
           mkdir -p release-apks
           # 校验仅产出单个 universal Release APK
           apks=(build/outputs/apk/release/*.apk)
