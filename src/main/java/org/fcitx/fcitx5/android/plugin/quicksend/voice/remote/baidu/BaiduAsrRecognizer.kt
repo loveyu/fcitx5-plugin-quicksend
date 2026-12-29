@@ -93,6 +93,11 @@ class BaiduAsrRecognizer(private val config: BaiduAsrBackend) :
         if (errNo != 0) {
             val errMsg = obj.optString("err_msg", "unknown error")
             VoiceLog.w(tag, "baidu error err_no=$errNo: $errMsg")
+            // -3101（5s 无音频超时）属可恢复业务超时 → 软结束本轮保留已识别文本
+            if (errNo == -3101) {
+                markFinal(RecognitionEvent.Final(lastPartialText))
+                return
+            }
             val kind = classifyErrorNo(errNo)
             // -3003/-3005 只影响当前句，服务端不关连接，只记日志不 fail
             if (errNo != -3003 && errNo != -3005) {
@@ -128,7 +133,9 @@ class BaiduAsrRecognizer(private val config: BaiduAsrBackend) :
      * 将多句累积的 [lastPartialText] 作为 Final 提交。
      */
     override fun onServerClose(code: Int, reason: String) {
-        markFinal(RecognitionEvent.Final(lastPartialText))
+        if (!isSessionEnded) {
+            markFinal(RecognitionEvent.Final(lastPartialText))
+        }
     }
 
     /** WS 升级失败：401 → 鉴权；5xx → 过载。 */

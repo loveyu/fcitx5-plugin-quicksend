@@ -15,21 +15,25 @@ import android.content.ServiceConnection
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.text.SpannableStringBuilder
+import android.text.TextUtils
 import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.KeyEvent
 import android.view.View
+import android.view.WindowInsets
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -44,6 +48,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import org.fcitx.fcitx5.android.common.ipc.IInputWindowStateListener
 import org.fcitx.fcitx5.android.common.ipc.IQuickSendService
@@ -92,7 +97,9 @@ class VoiceOverlayService : Service() {
     private var collectJob: Job? = null
     private var remoteService: IQuickSendService? = null
     private var bound = false
-    private var registered = false
+    @Volatile private var registered = false
+    @Volatile private var destroyed = false
+    private var closing = false
 
     private var voiceMode = VoiceMode.LOCAL
     private var currentPrefs: SharedPreferences? = null
@@ -105,8 +112,10 @@ class VoiceOverlayService : Service() {
     private var inTestMode = false
     private var testBackend: RemoteBackend? = null
 
-    /** 聆听时自动暂停音视频：标记是否已暂停，完成/关闭时恢复。 */
-    private var mediaWasPaused = false
+    /** 聆听时自动暂停音视频：使用标准 AudioFocus 按整个服务会话持有，onDestroy 统一释放。 */
+    private var audioFocusHeld = false
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { }
 
     private val backendJson = Json { ignoreUnknownKeys = true }
 
@@ -138,21 +147,21 @@ class VoiceOverlayService : Service() {
             VoiceLog.w(TAG, "fcitx IQuickSendService disconnected")
             registered = false
             remoteService = null
-            mainHandler.post { closeAndStop() }
+            if (!inTestMode) mainHandler.post { closeAndStop() }
         }
 
         override fun onBindingDied(name: ComponentName) {
             VoiceLog.w(TAG, "fcitx IQuickSendService binding died")
             registered = false
             remoteService = null
-            mainHandler.post { closeAndStop() }
+            if (!inTestMode) mainHandler.post { closeAndStop() }
         }
 
         override fun onNullBinding(name: ComponentName) {
             VoiceLog.w(TAG, "fcitx IQuickSendService null binding")
             registered = false
             remoteService = null
-            mainHandler.post { closeAndStop() }
+            if (!inTestMode) mainHandler.post { closeAndStop() }
         }
     }
 
@@ -160,25 +169,43 @@ class VoiceOverlayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        destroyed = false
+        closing = false
         VoiceLog.i(TAG, "onCreate")
         windowManager = getSystemService(WINDOW_SERVICE) as? android.view.WindowManager
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val container = overlayView ?: return
+        if (!container.isAttachedToWindow) return
+        partialScroll?.maxHeightPx = maxPartialHeightPx()
+        val lp = container.layoutParams as? android.view.WindowManager.LayoutParams ?: return
+        lp.width = overlayWidthPx()
+        lp.y = overlayBottomOffsetPx()
+        runCatching { windowManager?.updateViewLayout(container, lp) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         VoiceLog.i(TAG, "onStartCommand action=${intent?.action}")
         if (intent?.action != ACTION_START) {
+            // 经 startForegroundService 启动时，即使立即退出也需先以 shortService 满足 5s 前台契约
+            startForegroundCompat(useShortService = true)
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             stopSelf(startId)
             return START_NOT_STICKY
         }
         // Android 14+ foregroundServiceType=microphone 要求先具备 RECORD_AUDIO 权限；
-        // 无权限或被系统 FGS 限制拒绝时，安全提示并退出而不崩溃。
+        // 无权限时先以 shortService 满足 startForegroundService 契约再提示退出，杜绝 5s 超时崩服。
         if (!hasRecordAudio()) {
             VoiceLog.w(TAG, "onStartCommand: RECORD_AUDIO not granted")
+            startForegroundCompat(useShortService = true)
             Toast.makeText(this, getString(R.string.voice_need_record_permission), Toast.LENGTH_LONG).show()
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        if (!startForegroundCompat()) {
+        if (!startForegroundCompat(useShortService = false)) {
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -209,7 +236,8 @@ class VoiceOverlayService : Service() {
             inTestMode = false
             testBackend = null
         }
-        if (!bound) {
+        // 单后端测试模式不依赖 host IPC，避免主程序未运行/重启误杀测试浮层
+        if (!inTestMode && !bound) {
             bound = runCatching {
                 bindService(
                     Intent("$fcitxAppId.quicksend.IPC").setPackage(fcitxAppId),
@@ -259,16 +287,35 @@ class VoiceOverlayService : Service() {
             return
         }
 
-        // 正常模式：构建优先级链（enable && tested）。链空且本地模型未就绪 → 阻塞。
+        // 正常模式：构建优先级链（enable && tested），在 IO 线程检查模型与 .so 引擎就绪态
         remoteQueue = RemoteBackendStore.activeBackends(this)
-        val modelNames = SherpaModelNames.fromPrefs(prefs)
-        if (remoteQueue.isEmpty() && !VoiceModelManager.isReady(this, modelNames)) {
-            VoiceLog.w(TAG, "evaluate: no active remote and model not ready")
-            showPrompt(getString(R.string.voice_model_not_ready))
+        if (remoteQueue.isNotEmpty()) {
+            VoiceLog.i(TAG, "evaluate: ok, remote chain size=${remoteQueue.size}")
+            startVoice(prefs)
             return
         }
-        VoiceLog.i(TAG, "evaluate: ok, remote chain size=${remoteQueue.size}")
-        startVoice(prefs)
+        val modelNames = SherpaModelNames.fromPrefs(prefs)
+        scope.launch {
+            val (modelReady, libReady) = withContext(Dispatchers.IO) {
+                VoiceModelManager.isReady(applicationContext, modelNames) to
+                    NativeLibManager.isReady(applicationContext)
+            }
+            if (destroyed || overlayView == null || controller != null) return@launch
+            when {
+                !modelReady -> {
+                    VoiceLog.w(TAG, "evaluate: no active remote and model not ready")
+                    showPrompt(getString(R.string.voice_model_not_ready))
+                }
+                !libReady -> {
+                    VoiceLog.w(TAG, "evaluate: no active remote and native lib not ready")
+                    showPrompt(getString(R.string.voice_native_not_ready))
+                }
+                else -> {
+                    VoiceLog.i(TAG, "evaluate: ok, local ready")
+                    startVoice(prefs)
+                }
+            }
+        }
     }
 
     private fun startVoice(prefs: android.content.SharedPreferences) {
@@ -317,36 +364,29 @@ class VoiceOverlayService : Service() {
     private fun switchToLocalMode(displayMode: VoiceMode, reason: String) {
         val prefs = currentPrefs ?: return
         val modelNames = SherpaModelNames.fromPrefs(prefs)
-        if (!VoiceModelManager.isReady(this, modelNames)) {
-            AppLog.e(TAG, "cannot switch to local, model not ready ($reason)")
-            mainHandler.post {
-                Toast.makeText(this, getString(R.string.voice_fallback_failed), Toast.LENGTH_LONG).show()
+        scope.launch {
+            val (modelReady, libReady) = withContext(Dispatchers.IO) {
+                VoiceModelManager.isReady(applicationContext, modelNames) to
+                    NativeLibManager.isReady(applicationContext)
+            }
+            if (destroyed || overlayView == null) return@launch
+            if (!modelReady || !libReady) {
+                AppLog.e(TAG, "cannot switch to local, modelReady=$modelReady libReady=$libReady ($reason)")
+                Toast.makeText(
+                    this@VoiceOverlayService,
+                    getString(if (!libReady) R.string.voice_native_not_ready else R.string.voice_fallback_failed),
+                    Toast.LENGTH_LONG
+                ).show()
                 closeAndStop()
+                return@launch
             }
-            return
-        }
-        VoiceLog.i(TAG, "switch to local: $reason (mode=$displayMode)")
-        voiceMode = displayMode
-        updateForceLocalToggle()
-        teardownCurrentController()
-        // 模型首次加载耗时数秒，此期间已无 controller 驱动 UI；手动刷新为本地「初始化中」，
-        // 否则状态文本会冻结在切换前的「[N]正在聆听」，误导用户以为网络仍在识别
-        // （此时网络已断、本地尚未就绪）。voiceMode 已改为 LOCAL/REMOTE_FALLBACK_LOCAL，
-        // buildStatusText 据此生成 [L]/[NL] 前缀，随后新 controller 的 Listening 自然衔接。
-        runOnUiThread { updateUi(VoiceUiState.Initializing) }
-        scope.launch(Dispatchers.IO) {
-            try {
-                val rec = makeLocalRecognizer(prefs)
-                runOnUiThread { createAndStartController { rec } }
-            } catch (cancellation: CancellationException) {
-                throw cancellation
-            } catch (t: Throwable) {
-                AppLog.e(TAG, "switch to local failed", t)
-                mainHandler.post {
-                    Toast.makeText(this@VoiceOverlayService, getString(R.string.voice_fallback_failed), Toast.LENGTH_LONG).show()
-                    closeAndStop()
-                }
-            }
+            VoiceLog.i(TAG, "switch to local: $reason (mode=$displayMode)")
+            voiceMode = displayMode
+            updateForceLocalToggle()
+            teardownCurrentController()
+            updateUi(VoiceUiState.Initializing)
+            // 直接复用 createAndStartController，避免独立未管理协程在切回/销毁时泄漏 Lease
+            createAndStartController { makeLocalRecognizer(prefs) }
         }
     }
 
@@ -528,17 +568,28 @@ class VoiceOverlayService : Service() {
                         // 优先用服务端原始消息（如腾讯「资源包耗尽，请开通后付费…」），更可操作
                         val msg = state.message.ifBlank { getString(R.string.voice_remote_auth_error) }
                         st.text = buildStatusText(msg)
+                        pauseBtn?.visibility = View.GONE
+                        backspaceBtn?.visibility = View.GONE
+                        finishBtn?.visibility = View.GONE
                         Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                     }
                     voiceMode == VoiceMode.REMOTE && state.kind == ErrorKind.RemoteOverload -> {
                         val msg = state.message.ifBlank { getString(R.string.voice_remote_overload_error) }
                         st.text = buildStatusText(msg)
+                        pauseBtn?.visibility = View.GONE
+                        backspaceBtn?.visibility = View.GONE
+                        finishBtn?.visibility = View.GONE
                     }
                     voiceMode == VoiceMode.REMOTE -> {
                         switchToLocalMode(VoiceMode.REMOTE_FALLBACK_LOCAL, "all remotes failed (${state.kind})")
                         return
                     }
-                    else -> st.text = state.message
+                    else -> {
+                        st.text = state.message
+                        pauseBtn?.visibility = View.GONE
+                        backspaceBtn?.visibility = View.GONE
+                        finishBtn?.visibility = View.GONE
+                    }
                 }
             }
             VoiceUiState.NotReady -> showPrompt(getString(R.string.voice_model_not_ready))
@@ -548,37 +599,51 @@ class VoiceOverlayService : Service() {
     private fun handleMediaAutoPause(state: VoiceUiState) {
         val prefs = currentPrefs ?: return
         if (!prefs.getBoolean(QuickSendPrefs.VOICE_AUTO_PAUSE_MEDIA, false)) return
-        when (state) {
-            VoiceUiState.Listening, is VoiceUiState.Partial, is VoiceUiState.Paused -> {
-                if (!mediaWasPaused) {
-                    val am = getSystemService(AUDIO_SERVICE) as AudioManager
-                    if (am.isMusicActive) {
-                        dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE)
-                        mediaWasPaused = true
-                    }
-                }
-            }
-            VoiceUiState.Initializing -> { /* 初始化阶段不暂停 */ }
-            VoiceUiState.Finishing, is VoiceUiState.Error -> {
-                if (mediaWasPaused) {
-                    dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY)
-                    mediaWasPaused = false
-                }
-            }
-            VoiceUiState.Idle, VoiceUiState.NotReady -> {
-                if (mediaWasPaused) {
-                    dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY)
-                    mediaWasPaused = false
-                }
-            }
+        // 使用标准 AudioFocus 按整个语音会话持有并在 onDestroy() 统一释放，
+        // 避免全局 dispatchMediaKeyEvent 误唤醒无关音乐 App 及远端切换期间媒体闪烁。
+        if (state is VoiceUiState.Listening || state is VoiceUiState.Partial) {
+            requestVoiceAudioFocus()
         }
     }
 
-    private fun dispatchMediaKey(keyCode: Int) {
-        VoiceLog.i(TAG, "auto media key: keyCode=$keyCode")
-        val am = getSystemService(AUDIO_SERVICE) as AudioManager
-        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
-        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+    private fun requestVoiceAudioFocus() {
+        if (audioFocusHeld) return
+        val am = getSystemService(AUDIO_SERVICE) as? AudioManager ?: return
+        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setOnAudioFocusChangeListener(audioFocusChangeListener)
+                .build()
+            audioFocusRequest = req
+            am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        } else {
+            @Suppress("DEPRECATION")
+            am.requestAudioFocus(
+                audioFocusChangeListener,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
+            ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }
+        audioFocusHeld = granted
+        VoiceLog.i(TAG, "requestVoiceAudioFocus granted=$granted")
+    }
+
+    private fun abandonVoiceAudioFocus() {
+        if (!audioFocusHeld) return
+        val am = getSystemService(AUDIO_SERVICE) as? AudioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioFocusRequest?.let { runCatching { am.abandonAudioFocusRequest(it) } }
+            audioFocusRequest = null
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { am.abandonAudioFocus(audioFocusChangeListener) }
+        }
+        audioFocusHeld = false
     }
 
     private fun buildStatusText(text: String): CharSequence {
@@ -696,12 +761,13 @@ class VoiceOverlayService : Service() {
         pauseBtn = stopBtn
         backspaceBtn = delBtn
         finishBtn = finishBtnView
+        val gap = dp(6)
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
             setPadding(dp(10), dp(4), dp(10), dp(10))
-            addView(stopBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            addView(delBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(stopBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = gap })
+            addView(delBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = gap })
             addView(finishBtnView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         }
         buttonRow = row
@@ -726,14 +792,14 @@ class VoiceOverlayService : Service() {
         }
 
         val lp = android.view.WindowManager.LayoutParams(
-            dp(300),
+            overlayWidthPx(),
             android.view.WindowManager.LayoutParams.WRAP_CONTENT,
             android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = dp(80)
+            y = overlayBottomOffsetPx()
         }
         val added = runCatching { wm.addView(container, lp) }
             .onFailure { VoiceLog.e(TAG, "showOverlay addView failed: ${it.message}", it) }
@@ -749,8 +815,10 @@ class VoiceOverlayService : Service() {
         TextView(this).apply {
             this.text = text
             gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            val p = dp(12)
+            val p = dp(10)
             setPadding(p, dp(10), p, dp(10))
             if (secondary) {
                 setTextColor(resolveColor(R.color.qs_text_primary))
@@ -791,7 +859,7 @@ class VoiceOverlayService : Service() {
         if (tb != null) RemoteBackendStore.setTested(this, tb.id, pass)
         val msg = if (pass) getString(R.string.voice_test_passed)
         else getString(R.string.voice_test_failed_msg, text.ifBlank { getString(R.string.voice_test_no_result) })
-        VoiceLog.i(TAG, "test final: \"$text\" → pass=$pass")
+        VoiceLog.i(TAG, "test final len=${text.length} → pass=$pass")
         mainHandler.post {
             Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             closeAndStop()
@@ -799,8 +867,17 @@ class VoiceOverlayService : Service() {
     }
 
     private fun closeAndStop() {
-        runCatching { controller?.close() }
-        stopSelf()
+        if (closing) return
+        closing = true
+        val ctrl = controller
+        if (ctrl == null) {
+            stopSelf()
+            return
+        }
+        // 等待 controller.close() 完成 setComposingText("") 清理后由 onSessionEnd 触发 stopSelf()；
+        // 配 500ms 兜底防异常卡住不关闭。
+        runCatching { ctrl.close() }
+        mainHandler.postDelayed({ if (!destroyed) stopSelf() }, 500L)
     }
 
     private fun openSettings() {
@@ -832,13 +909,17 @@ class VoiceOverlayService : Service() {
     }
 
     override fun onDestroy() {
+        destroyed = true
+        mainHandler.removeCallbacksAndMessages(null)
         VoiceLog.i(TAG, "onDestroy")
-        if (mediaWasPaused) {
-            dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY)
-            mediaWasPaused = false
-        }
-        runCatching { if (registered) remoteService?.unregisterInputWindowStateListener(inputWindowListener) }
+        abandonVoiceAudioFocus()
+        val remoteToUnreg = if (registered) remoteService else null
         registered = false
+        if (remoteToUnreg != null) {
+            Thread({
+                runCatching { remoteToUnreg.unregisterInputWindowStateListener(inputWindowListener) }
+            }, "voice-overlay-unreg").apply { isDaemon = true; start() }
+        }
         collectJob?.cancel()
         collectJob = null
         controller?.destroy()
@@ -853,7 +934,7 @@ class VoiceOverlayService : Service() {
         super.onDestroy()
     }
 
-    private fun startForegroundCompat(): Boolean {
+    private fun startForegroundCompat(useShortService: Boolean = false): Boolean {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
@@ -869,16 +950,21 @@ class VoiceOverlayService : Service() {
             .build()
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                val type = if (useShortService) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                }
+                startForeground(NOTIF_ID, notif, type)
             } else {
                 startForeground(NOTIF_ID, notif)
             }
             true
         } catch (e: SecurityException) {
-            VoiceLog.e(TAG, "startForeground denied: ${e.message}", e)
+            VoiceLog.e(TAG, "startForeground denied (short=$useShortService): ${e.message}", e)
             false
         } catch (e: IllegalStateException) {
-            VoiceLog.e(TAG, "startForeground not allowed: ${e.message}", e)
+            VoiceLog.e(TAG, "startForeground not allowed (short=$useShortService): ${e.message}", e)
             false
         }
     }
@@ -886,9 +972,37 @@ class VoiceOverlayService : Service() {
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun resolveColor(id: Int): Int = ContextCompat.getColor(this, id)
 
-    /** 实时文本区最大高度：屏幕高的 35%，夹在 [120dp, 320dp]，防止超长文本把浮层顶出屏幕。 */
-    private fun maxPartialHeightPx(): Int =
-        (resources.displayMetrics.heightPixels * 0.35f).toInt().coerceIn(dp(120), dp(320))
+    private fun safeScreenSize(): Pair<Int, Int> {
+        val wm = windowManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
+            val metrics = wm.currentWindowMetrics
+            val b = metrics.bounds
+            val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+            )
+            return (b.width() - insets.left - insets.right).coerceAtLeast(dp(200)) to
+                (b.height() - insets.top - insets.bottom).coerceAtLeast(dp(200))
+        }
+        val d = resources.displayMetrics
+        return d.widthPixels to d.heightPixels
+    }
+
+    private fun overlayWidthPx(): Int {
+        val (safeW, _) = safeScreenSize()
+        return minOf(dp(320), (safeW - dp(24)).coerceAtLeast(dp(200)))
+    }
+
+    private fun overlayBottomOffsetPx(): Int {
+        val (_, safeH) = safeScreenSize()
+        return if (safeH < dp(500)) dp(16) else dp(48)
+    }
+
+    /** 实时文本区最大高度：按当前安全区高度动态封顶，横屏下不把标题栏顶出屏幕。 */
+    private fun maxPartialHeightPx(): Int {
+        val (_, safeH) = safeScreenSize()
+        val cap = (safeH * 0.30f).toInt()
+        return cap.coerceIn(dp(72), dp(280))
+    }
 
     /** 文本持续追加时让实时文本区滚到底部，展示最新识别内容。 */
     private fun scrollPartialToBottom() {

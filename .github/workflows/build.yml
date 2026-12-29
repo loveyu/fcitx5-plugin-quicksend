@@ -17,6 +17,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -36,16 +38,21 @@ jobs:
         id: sherpaver
         run: |
           v=$(awk -F'"' '/sherpaAarVersion = "/{print $2; exit}' build.gradle.kts)
+          sha=$(awk -F'"' '/sherpaAarSha256 = "/{print $2; exit}' build.gradle.kts)
           echo "v=$v" >> "$GITHUB_OUTPUT"
+          echo "sha=${sha:0:12}" >> "$GITHUB_OUTPUT"
 
       - name: Restore Sherpa AAR cache
         uses: actions/cache@v4
         with:
           path: libs
-          key: sherpa-aar-${{ steps.sherpaver.outputs.v }}
+          key: sherpa-aar-${{ steps.sherpaver.outputs.v }}-${{ steps.sherpaver.outputs.sha }}
 
       - name: Run Unit Tests
         run: ./gradlew testDebugUnitTest
+
+      - name: Run Lint
+        run: ./gradlew lintDebug
 
       - name: Build Debug APK
         run: ./gradlew assembleDebug
@@ -66,6 +73,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -84,9 +93,11 @@ jobs:
       - name: Setup keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "ERROR: KEYSTORE_BASE64 secret is empty" >&2
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ]; then
+            echo "ERROR: KEYSTORE_BASE64, KEYSTORE_PASSWORD and KEY_ALIAS secrets are required" >&2
             exit 1
           fi
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
@@ -96,13 +107,15 @@ jobs:
         id: sherpaver
         run: |
           v=$(awk -F'"' '/sherpaAarVersion = "/{print $2; exit}' build.gradle.kts)
+          sha=$(awk -F'"' '/sherpaAarSha256 = "/{print $2; exit}' build.gradle.kts)
           echo "v=$v" >> "$GITHUB_OUTPUT"
+          echo "sha=${sha:0:12}" >> "$GITHUB_OUTPUT"
 
       - name: Restore Sherpa AAR cache
         uses: actions/cache@v4
         with:
           path: libs
-          key: sherpa-aar-${{ steps.sherpaver.outputs.v }}
+          key: sherpa-aar-${{ steps.sherpaver.outputs.v }}-${{ steps.sherpaver.outputs.sha }}
 
       - name: Run Unit Tests
         run: ./gradlew testDebugUnitTest
@@ -119,13 +132,30 @@ jobs:
         run: |
           set -e
           mkdir -p release-apks
-          # APK 不再按 ABI 拆分（native 库改为运行时下载），只产出一个 universal 单包
-          cp build/outputs/apk/release/*.apk "release-apks/QuickSendPlugin-${{ github.ref_name }}-release.apk"
-          # 从 AAR 抽取各 ABI 的 4 个 .so 打成 zip 上传（zip 可避免裸 .so 被 Cloud/浏览器拦截）
+          # 校验仅产出单个 universal Release APK
+          apks=(build/outputs/apk/release/*.apk)
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "ERROR: expected 1 release APK, found ${#apks[@]}" >&2
+            exit 1
+          fi
+          cp "${apks[0]}" "release-apks/QuickSendPlugin-${{ github.ref_name }}-release.apk"
+          # 从 AAR 抽取各 ABI 的 4 个 .so 前复核 SHA-256 与 4 件套完整性
           v=$(awk -F'"' '/sherpaAarVersion = "/{print $2; exit}' build.gradle.kts)
+          expected_sha=$(awk -F'"' '/sherpaAarSha256 = "/{print $2; exit}' build.gradle.kts)
+          actual_sha=$(sha256sum "libs/sherpa-onnx-$v.aar" | awk '{print $1}')
+          if [ "$actual_sha" != "$expected_sha" ]; then
+            echo "ERROR: AAR SHA-256 mismatch ($actual_sha != $expected_sha)" >&2
+            exit 1
+          fi
           tmp=$(mktemp -d)
-          unzip -q libs/sherpa-onnx-$v.aar 'jni/*' -d "$tmp"
+          unzip -q "libs/sherpa-onnx-$v.aar" 'jni/*' -d "$tmp"
           for abi in arm64-v8a armeabi-v7a x86_64; do
+            for lib in libonnxruntime.so libsherpa-onnx-c-api.so libsherpa-onnx-cxx-api.so libsherpa-onnx-jni.so; do
+              if [ ! -f "$tmp/jni/$abi/$lib" ]; then
+                echo "ERROR: missing $abi/$lib in AAR" >&2
+                exit 1
+              fi
+            done
             (cd "$tmp/jni/$abi" && zip -q "$GITHUB_WORKSPACE/release-apks/sherpa-onnx-$v-$abi.zip" *.so)
           done
           rm -rf "$tmp"

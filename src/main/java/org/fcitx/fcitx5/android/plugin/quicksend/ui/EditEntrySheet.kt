@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -117,7 +119,8 @@ fun EditEntrySheet(entry: QuickSendEntry?, onDismiss: () -> Unit) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 560.dp)
+                .navigationBarsPadding()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp)
@@ -278,6 +281,7 @@ private fun SegmentChip(seg: ContentSegment, onRemove: () -> Unit) {
 }
 
 /** 创建延迟段；普通文本中的花括号不会被解析成延迟。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DelayPickerDialog(onPick: (Long) -> Unit, onDismiss: () -> Unit) {
     val context = LocalContext.current
@@ -324,7 +328,7 @@ private fun DelayPickerDialog(onPick: (Long) -> Unit, onDismiss: () -> Unit) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 6.dp)
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     listOf(50L, 80L, 100L, 200L).forEach { preset ->
                         TextButton(onClick = { onPick(preset) }) { Text("$preset ms") }
                     }

@@ -25,14 +25,31 @@ echo ""
 read -rsp "请确认密钥库密码: " STORE_PASSWORD_CONFIRM
 echo ""
 
+if [ "${#STORE_PASSWORD}" -lt 6 ]; then
+    echo "错误: 密码长度至少 6 位"
+    exit 1
+fi
+
 if [ "$STORE_PASSWORD" != "$STORE_PASSWORD_CONFIRM" ]; then
     echo "错误: 两次密码不一致"
     exit 1
 fi
 
-read -rsp "请输入密钥密码 (默认与密钥库密码相同): " KEY_PASSWORD
-echo ""
-KEY_PASSWORD=${KEY_PASSWORD:-$STORE_PASSWORD}
+# PKCS12 密钥库要求密钥密码与密钥库密码一致，避免 keytool 忽略独立 keypass
+KEY_PASSWORD="$STORE_PASSWORD"
+
+escape_prop_value() {
+    local v="$1"
+    v="${v//\\/\\\\}"
+    v="${v//=/\\=}"
+    v="${v//:/\\:}"
+    v="${v//#/\\#}"
+    v="${v//!/\\!}"
+    if [[ "$v" == " "* ]]; then
+        v="\\$v"
+    fi
+    printf '%s' "$v"
+}
 
 read -rp "请输入有效期 (天，默认: 10000): " VALIDITY
 VALIDITY=${VALIDITY:-10000}
@@ -70,13 +87,13 @@ keytool -genkeypair \
     -keypass:env KEYTOOL_KEY_PASS \
     -dname "CN=$CN, OU=$OU, O=$O, L=$L, ST=$ST, C=$C"
 
-# 生成 keystore.properties（与 build.gradle.kts 约定对齐）
-cat > "$PROPERTIES_FILE" << EOF
-STORE_FILE=$KEYSTORE_FILE
-STORE_PASSWORD=$STORE_PASSWORD
-KEY_ALIAS=$KEY_ALIAS
-KEY_PASSWORD=$KEY_PASSWORD
-EOF
+# 生成 keystore.properties（转义特殊字符，避免 Properties.load 破坏密码）
+{
+    printf 'STORE_FILE=%s\n' "$(escape_prop_value "$KEYSTORE_FILE")"
+    printf 'STORE_PASSWORD=%s\n' "$(escape_prop_value "$STORE_PASSWORD")"
+    printf 'KEY_ALIAS=%s\n' "$(escape_prop_value "$KEY_ALIAS")"
+    printf 'KEY_PASSWORD=%s\n' "$(escape_prop_value "$KEY_PASSWORD")"
+} > "$PROPERTIES_FILE"
 chmod 600 "$KEYSTORE_FILE" "$PROPERTIES_FILE"
 
 echo ""

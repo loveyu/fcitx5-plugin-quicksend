@@ -10,7 +10,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -28,8 +29,8 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,6 +44,7 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.launch
 import org.fcitx.fcitx5.android.plugin.quicksend.R
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.VoiceOverlayService
+import org.fcitx.fcitx5.android.plugin.quicksend.voice.net.ProxyConfig
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.remote.AlibabaCloudAsrBackend
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.remote.BaiduAsrBackend
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.remote.GlmAsrBackend
@@ -79,124 +81,187 @@ fun RemoteBackendEditDrawer(
     // V1/V2 字段同构，取实际后端的值；都没有时按各自默认（仅影响新建瞬时态）
     val tencent: TencentAsrBackend? = tencentV1 ?: tencentV2
 
-    var name by remember(backend.id) { mutableStateOf(backend.name) }
-    var enable by remember(backend.id) { mutableStateOf(backend.enable) }
-    var proxy by remember(backend.id) { mutableStateOf(backend.proxy) }
-    var baseUrl by remember(backend.id) { mutableStateOf(tencent?.baseUrl ?: "") }
-    var url by remember(backend.id) { mutableStateOf(streaming?.url ?: alibaba?.url ?: "") }
-    var token by remember(backend.id) { mutableStateOf(streaming?.token ?: alibaba?.token ?: "") }
-    var appId by remember(backend.id) { mutableStateOf(tencent?.appId ?: "") }
-    var secretId by remember(backend.id) { mutableStateOf(tencent?.secretId ?: "") }
-    var secretKey by remember(backend.id) { mutableStateOf(tencent?.secretKey ?: "") }
-    var engine by remember(backend.id) {
+    var name by rememberSaveable(backend.id) { mutableStateOf(backend.name) }
+    var enable by rememberSaveable(backend.id) { mutableStateOf(backend.enable) }
+    var proxy by rememberSaveable(backend.id) { mutableStateOf(backend.proxy) }
+    var baseUrl by rememberSaveable(backend.id) { mutableStateOf(tencent?.baseUrl ?: "") }
+    var url by rememberSaveable(backend.id) { mutableStateOf(streaming?.url ?: alibaba?.url ?: "") }
+    var token by rememberSaveable(backend.id) { mutableStateOf(streaming?.token ?: "") }
+    var appId by rememberSaveable(backend.id) { mutableStateOf(tencent?.appId ?: "") }
+    var secretId by rememberSaveable(backend.id) { mutableStateOf(tencent?.secretId ?: "") }
+    var secretKey by rememberSaveable(backend.id) { mutableStateOf(tencent?.secretKey ?: "") }
+    var engine by rememberSaveable(backend.id) {
         mutableStateOf(tencent?.engineModelType ?: if (tencentV1 != null) "16k_zh" else "16k_zh_en_2.0")
     }
-    var voiceFormat by remember(backend.id) { mutableStateOf((tencent?.voiceFormat ?: 1).toString()) }
-    var needVad by remember(backend.id) { mutableStateOf((tencent?.needVad ?: 1).toString()) }
-    var filterDirty by remember(backend.id) { mutableStateOf((tencent?.filterDirty ?: 0).toString()) }
-    var filterModal by remember(backend.id) { mutableStateOf((tencent?.filterModal ?: 0).toString()) }
-    var filterPunc by remember(backend.id) { mutableStateOf((tencentV1?.filterPunc ?: 0).toString()) }
-    var convertNum by remember(backend.id) { mutableStateOf((tencent?.convertNumMode ?: 1).toString()) }
-    var hotword by remember(backend.id) { mutableStateOf(tencent?.hotwordList ?: "") }
-    var appKey by remember(backend.id) { mutableStateOf(alibaba?.appKey ?: "") }
-    var alibabaToken by remember(backend.id) { mutableStateOf(alibaba?.token ?: "") }
-    var alibabaAkId by remember(backend.id) { mutableStateOf(alibaba?.accessKeyId ?: "") }
-    var alibabaAkSecret by remember(backend.id) { mutableStateOf(alibaba?.accessKeySecret ?: "") }
-    var alibabaSampleRate by remember(backend.id) { mutableStateOf((alibaba?.sampleRate ?: 16000).toString()) }
-    var alibabaIntermediate by remember(backend.id) { mutableStateOf(alibaba?.enableIntermediateResult ?: true) }
-    var alibabaPunctuation by remember(backend.id) { mutableStateOf(alibaba?.enablePunctuationPrediction ?: true) }
-    var alibabaItn by remember(backend.id) { mutableStateOf(alibaba?.enableInverseTextNormalization ?: true) }
-    var glmApiKey by remember(backend.id) { mutableStateOf(glm?.apiKey ?: "") }
-    var glmBaseUrl by remember(backend.id) { mutableStateOf(glm?.baseUrl ?: GlmAsrBackend.DEFAULT_BASE_URL) }
-    var glmHotwords by remember(backend.id) { mutableStateOf(glm?.hotwords ?: "") }
+    var voiceFormat by rememberSaveable(backend.id) { mutableStateOf((tencent?.voiceFormat ?: 1).toString()) }
+    var needVad by rememberSaveable(backend.id) { mutableStateOf((tencent?.needVad ?: 1).toString()) }
+    var filterDirty by rememberSaveable(backend.id) { mutableStateOf((tencent?.filterDirty ?: 0).toString()) }
+    var filterModal by rememberSaveable(backend.id) { mutableStateOf((tencent?.filterModal ?: 0).toString()) }
+    var filterPunc by rememberSaveable(backend.id) { mutableStateOf((tencentV1?.filterPunc ?: 0).toString()) }
+    var convertNum by rememberSaveable(backend.id) { mutableStateOf((tencent?.convertNumMode ?: 1).toString()) }
+    var hotword by rememberSaveable(backend.id) { mutableStateOf(tencent?.hotwordList ?: "") }
+    var appKey by rememberSaveable(backend.id) { mutableStateOf(alibaba?.appKey ?: "") }
+    var alibabaToken by rememberSaveable(backend.id) { mutableStateOf(alibaba?.token ?: "") }
+    var alibabaAkId by rememberSaveable(backend.id) { mutableStateOf(alibaba?.accessKeyId ?: "") }
+    var alibabaAkSecret by rememberSaveable(backend.id) { mutableStateOf(alibaba?.accessKeySecret ?: "") }
+    var alibabaSampleRate by rememberSaveable(backend.id) { mutableStateOf((alibaba?.sampleRate ?: 16000).toString()) }
+    var alibabaIntermediate by rememberSaveable(backend.id) { mutableStateOf(alibaba?.enableIntermediateResult ?: true) }
+    var alibabaPunctuation by rememberSaveable(backend.id) { mutableStateOf(alibaba?.enablePunctuationPrediction ?: true) }
+    var alibabaItn by rememberSaveable(backend.id) { mutableStateOf(alibaba?.enableInverseTextNormalization ?: true) }
+    var glmApiKey by rememberSaveable(backend.id) { mutableStateOf(glm?.apiKey ?: "") }
+    var glmBaseUrl by rememberSaveable(backend.id) { mutableStateOf(glm?.baseUrl ?: GlmAsrBackend.DEFAULT_BASE_URL) }
+    var glmHotwords by rememberSaveable(backend.id) { mutableStateOf(glm?.hotwords ?: "") }
     val baidu = backend as? BaiduAsrBackend
-    var baiduUrl by remember(backend.id) { mutableStateOf(baidu?.url ?: BaiduAsrBackend.DEFAULT_URL) }
-    var baiduAppId by remember(backend.id) { mutableStateOf(baidu?.appId ?: "") }
-    var baiduAppKey by remember(backend.id) { mutableStateOf(baidu?.appKey ?: "") }
-    var baiduDevPid by remember(backend.id) { mutableStateOf((baidu?.devPid ?: BaiduAsrBackend.DEFAULT_DEV_PID).toString()) }
+    var baiduUrl by rememberSaveable(backend.id) { mutableStateOf(baidu?.url ?: BaiduAsrBackend.DEFAULT_URL) }
+    var baiduAppId by rememberSaveable(backend.id) { mutableStateOf(baidu?.appId ?: "") }
+    var baiduAppKey by rememberSaveable(backend.id) { mutableStateOf(baidu?.appKey ?: "") }
+    var baiduDevPid by rememberSaveable(backend.id) { mutableStateOf((baidu?.devPid ?: BaiduAsrBackend.DEFAULT_DEV_PID).toString()) }
 
-    fun buildSaved(): RemoteBackend? = when (backend) {
-        is StreamingAsrServerBackend -> {
-            if (url.isBlank()) null
-            else backend.copy(
-                name = name.trim().ifBlank { "streaming-asr-server" },
-                enable = enable, proxy = proxy.trim(),
-                url = url.trim(), token = token.trim()
-            )
-        }
-        is TencentAsrV2Backend -> {
-            if (baseUrl.isBlank() || appId.isBlank() || secretId.isBlank() || secretKey.isBlank()) null
-            else backend.copy(
-                name = name.trim().ifBlank { "tencent-asr-v2" },
-                enable = enable, proxy = proxy.trim(),
-                baseUrl = baseUrl.trim(),
-                appId = appId.trim(),
-                secretId = secretId.trim(),
-                secretKey = secretKey.trim(),
-                engineModelType = engine.trim().ifBlank { "16k_zh_en_2.0" },
-                voiceFormat = voiceFormat.toIntOrNull() ?: 1,
-                needVad = needVad.toIntOrNull() ?: 1,
-                filterDirty = filterDirty.toIntOrNull() ?: 0,
-                filterModal = filterModal.toIntOrNull() ?: 0,
-                convertNumMode = convertNum.toIntOrNull() ?: 1,
-                hotwordList = hotword.trim(),
-            )
-        }
-        is TencentAsrV1Backend -> {
-            if (baseUrl.isBlank() || appId.isBlank() || secretId.isBlank() || secretKey.isBlank()) null
-            else backend.copy(
-                name = name.trim().ifBlank { "tencent-asr-v1" },
-                enable = enable, proxy = proxy.trim(),
-                baseUrl = baseUrl.trim(),
-                appId = appId.trim(),
-                secretId = secretId.trim(),
-                secretKey = secretKey.trim(),
-                engineModelType = engine.trim().ifBlank { "16k_zh" },
-                voiceFormat = voiceFormat.toIntOrNull() ?: 1,
-                needVad = needVad.toIntOrNull() ?: 1,
-                filterDirty = filterDirty.toIntOrNull() ?: 0,
-                filterModal = filterModal.toIntOrNull() ?: 0,
-                filterPunc = filterPunc.toIntOrNull() ?: 0,
-                convertNumMode = convertNum.toIntOrNull() ?: 1,
-                hotwordList = hotword.trim(),
-            )
-        }
-        is AlibabaCloudAsrBackend -> {
-            if (url.isBlank() || appKey.isBlank()) null
-            else backend.copy(
-                name = name.trim().ifBlank { "alibaba-asr" },
-                enable = enable, proxy = proxy.trim(),
-                url = url.trim(),
-                appKey = appKey.trim(),
-                token = alibabaToken.trim(),
-                accessKeyId = alibabaAkId.trim(),
-                accessKeySecret = alibabaAkSecret.trim(),
-                enableIntermediateResult = alibabaIntermediate,
-                enablePunctuationPrediction = alibabaPunctuation,
-                enableInverseTextNormalization = alibabaItn,
-                sampleRate = alibabaSampleRate.toIntOrNull() ?: 16000,
-            )
-        }
-        is GlmAsrBackend -> {
-            if (glmApiKey.isBlank()) null
-            else backend.copy(
-                name = name.trim().ifBlank { "glm-asr" },
-                enable = enable, proxy = proxy.trim(),
-                apiKey = glmApiKey.trim(),
-                baseUrl = glmBaseUrl.trim().ifBlank { GlmAsrBackend.DEFAULT_BASE_URL },
-                hotwords = glmHotwords.trim(),
-            )
-        }
-        is BaiduAsrBackend -> {
-            if (baiduAppId.isBlank() || baiduAppKey.isBlank()) null
-            else backend.copy(
-                name = name.trim().ifBlank { "baidu-asr" },
-                enable = enable, proxy = proxy.trim(),
-                url = baiduUrl.trim().ifBlank { BaiduAsrBackend.DEFAULT_URL },
-                appId = baiduAppId.trim(),
-                appKey = baiduAppKey.trim(),
-                devPid = baiduDevPid.toIntOrNull() ?: BaiduAsrBackend.DEFAULT_DEV_PID,
-            )
+    val proxyValid = ProxyConfig.isValidUriOrEmpty(proxy)
+    val baiduAppIdValid = baidu == null || baiduAppId.isBlank() || baiduAppId.trim().toIntOrNull() != null
+
+    fun buildSaved(): RemoteBackend? {
+        if (!proxyValid) return null
+        val trimmedProxy = proxy.trim()
+        return when (backend) {
+            is StreamingAsrServerBackend -> {
+                if (url.isBlank()) null
+                else {
+                    val newUrl = url.trim()
+                    val newToken = token.trim()
+                    val credChanged = newUrl != backend.url || newToken != backend.token || trimmedProxy != backend.proxy
+                    backend.copy(
+                        name = name.trim().ifBlank { "streaming-asr-server" },
+                        enable = enable,
+                        tested = if (credChanged) false else backend.tested,
+                        proxy = trimmedProxy,
+                        url = newUrl,
+                        token = newToken
+                    )
+                }
+            }
+            is TencentAsrV2Backend -> {
+                if (baseUrl.isBlank() || appId.isBlank() || secretId.isBlank() || secretKey.isBlank()) null
+                else {
+                    val newBase = baseUrl.trim()
+                    val newAppId = appId.trim()
+                    val newSid = secretId.trim()
+                    val newSkey = secretKey.trim()
+                    val credChanged = newBase != backend.baseUrl || newAppId != backend.appId ||
+                        newSid != backend.secretId || newSkey != backend.secretKey || trimmedProxy != backend.proxy
+                    backend.copy(
+                        name = name.trim().ifBlank { "tencent-asr-v2" },
+                        enable = enable,
+                        tested = if (credChanged) false else backend.tested,
+                        proxy = trimmedProxy,
+                        baseUrl = newBase,
+                        appId = newAppId,
+                        secretId = newSid,
+                        secretKey = newSkey,
+                        engineModelType = engine.trim().ifBlank { "16k_zh_en_2.0" },
+                        voiceFormat = voiceFormat.toIntOrNull() ?: 1,
+                        needVad = needVad.toIntOrNull() ?: 1,
+                        filterDirty = filterDirty.toIntOrNull() ?: 0,
+                        filterModal = filterModal.toIntOrNull() ?: 0,
+                        convertNumMode = convertNum.toIntOrNull() ?: 1,
+                        hotwordList = hotword.trim(),
+                    )
+                }
+            }
+            is TencentAsrV1Backend -> {
+                if (baseUrl.isBlank() || appId.isBlank() || secretId.isBlank() || secretKey.isBlank()) null
+                else {
+                    val newBase = baseUrl.trim()
+                    val newAppId = appId.trim()
+                    val newSid = secretId.trim()
+                    val newSkey = secretKey.trim()
+                    val credChanged = newBase != backend.baseUrl || newAppId != backend.appId ||
+                        newSid != backend.secretId || newSkey != backend.secretKey || trimmedProxy != backend.proxy
+                    backend.copy(
+                        name = name.trim().ifBlank { "tencent-asr-v1" },
+                        enable = enable,
+                        tested = if (credChanged) false else backend.tested,
+                        proxy = trimmedProxy,
+                        baseUrl = newBase,
+                        appId = newAppId,
+                        secretId = newSid,
+                        secretKey = newSkey,
+                        engineModelType = engine.trim().ifBlank { "16k_zh" },
+                        voiceFormat = voiceFormat.toIntOrNull() ?: 1,
+                        needVad = needVad.toIntOrNull() ?: 1,
+                        filterDirty = filterDirty.toIntOrNull() ?: 0,
+                        filterModal = filterModal.toIntOrNull() ?: 0,
+                        filterPunc = filterPunc.toIntOrNull() ?: 0,
+                        convertNumMode = convertNum.toIntOrNull() ?: 1,
+                        hotwordList = hotword.trim(),
+                    )
+                }
+            }
+            is AlibabaCloudAsrBackend -> {
+                if (url.isBlank() || appKey.isBlank()) null
+                else {
+                    val newUrl = url.trim()
+                    val newAppKey = appKey.trim()
+                    val newTok = alibabaToken.trim()
+                    val newAkId = alibabaAkId.trim()
+                    val newAkSec = alibabaAkSecret.trim()
+                    val credChanged = newUrl != backend.url || newAppKey != backend.appKey ||
+                        newTok != backend.token || newAkId != backend.accessKeyId ||
+                        newAkSec != backend.accessKeySecret || trimmedProxy != backend.proxy
+                    backend.copy(
+                        name = name.trim().ifBlank { "alibaba-asr" },
+                        enable = enable,
+                        tested = if (credChanged) false else backend.tested,
+                        proxy = trimmedProxy,
+                        url = newUrl,
+                        appKey = newAppKey,
+                        token = newTok,
+                        accessKeyId = newAkId,
+                        accessKeySecret = newAkSec,
+                        enableIntermediateResult = alibabaIntermediate,
+                        enablePunctuationPrediction = alibabaPunctuation,
+                        enableInverseTextNormalization = alibabaItn,
+                        sampleRate = alibabaSampleRate.toIntOrNull() ?: 16000,
+                    )
+                }
+            }
+            is GlmAsrBackend -> {
+                if (glmApiKey.isBlank()) null
+                else {
+                    val newKey = glmApiKey.trim()
+                    val newBase = glmBaseUrl.trim().ifBlank { GlmAsrBackend.DEFAULT_BASE_URL }
+                    val credChanged = newKey != backend.apiKey || newBase != backend.baseUrl || trimmedProxy != backend.proxy
+                    backend.copy(
+                        name = name.trim().ifBlank { "glm-asr" },
+                        enable = enable,
+                        tested = if (credChanged) false else backend.tested,
+                        proxy = trimmedProxy,
+                        apiKey = newKey,
+                        baseUrl = newBase,
+                        hotwords = glmHotwords.trim(),
+                    )
+                }
+            }
+            is BaiduAsrBackend -> {
+                val trimmedId = baiduAppId.trim()
+                if (trimmedId.isBlank() || trimmedId.toIntOrNull() == null || baiduAppKey.isBlank()) null
+                else {
+                    val newUrl = baiduUrl.trim().ifBlank { BaiduAsrBackend.DEFAULT_URL }
+                    val newKey = baiduAppKey.trim()
+                    val credChanged = newUrl != backend.url || trimmedId != backend.appId ||
+                        newKey != backend.appKey || trimmedProxy != backend.proxy
+                    backend.copy(
+                        name = name.trim().ifBlank { "baidu-asr" },
+                        enable = enable,
+                        tested = if (credChanged) false else backend.tested,
+                        proxy = trimmedProxy,
+                        url = newUrl,
+                        appId = trimmedId,
+                        appKey = newKey,
+                        devPid = baiduDevPid.toIntOrNull() ?: BaiduAsrBackend.DEFAULT_DEV_PID,
+                    )
+                }
+            }
         }
     }
 
@@ -255,7 +320,8 @@ fun RemoteBackendEditDrawer(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 560.dp)
+                .navigationBarsPadding()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -284,7 +350,10 @@ fun RemoteBackendEditDrawer(
                     OutlinedTextField(
                         value = token, onValueChange = { token = it },
                         label = { Text(stringResource(R.string.streaming_field_token)) },
-                        singleLine = true, modifier = Modifier.fillMaxWidth()
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
                 is TencentAsrV1Backend, is TencentAsrV2Backend -> {
@@ -403,7 +472,13 @@ fun RemoteBackendEditDrawer(
                     OutlinedTextField(
                         value = baiduAppId, onValueChange = { baiduAppId = it },
                         label = { Text(stringResource(R.string.baidu_field_appid)) },
-                        singleLine = true, modifier = Modifier.fillMaxWidth()
+                        singleLine = true,
+                        isError = !baiduAppIdValid,
+                        supportingText = if (!baiduAppIdValid) {
+                            { Text(stringResource(R.string.baidu_appid_invalid)) }
+                        } else null,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
                         value = baiduAppKey, onValueChange = { baiduAppKey = it },
@@ -429,7 +504,12 @@ fun RemoteBackendEditDrawer(
             OutlinedTextField(
                 value = proxy, onValueChange = { proxy = it },
                 label = { Text(stringResource(R.string.remote_field_proxy)) },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
+                singleLine = true,
+                isError = !proxyValid,
+                supportingText = if (!proxyValid) {
+                    { Text(stringResource(R.string.voice_proxy_invalid)) }
+                } else null,
+                modifier = Modifier.fillMaxWidth()
             )
 
             Text(
@@ -439,6 +519,14 @@ fun RemoteBackendEditDrawer(
 
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton(onClick = {
+                    if (!proxyValid) {
+                        toast(context, R.string.voice_proxy_invalid)
+                        return@OutlinedButton
+                    }
+                    if (!baiduAppIdValid) {
+                        toast(context, R.string.baidu_appid_invalid)
+                        return@OutlinedButton
+                    }
                     val saved = buildSaved()
                     if (saved == null) {
                         toast(context, R.string.remote_required_missing)
@@ -449,6 +537,14 @@ fun RemoteBackendEditDrawer(
                 }, modifier = Modifier.weight(1f)) { Text(stringResource(R.string.save)) }
 
                 Button(onClick = {
+                    if (!proxyValid) {
+                        toast(context, R.string.voice_proxy_invalid)
+                        return@Button
+                    }
+                    if (!baiduAppIdValid) {
+                        toast(context, R.string.baidu_appid_invalid)
+                        return@Button
+                    }
                     val saved = buildSaved() ?: run {
                         toast(context, R.string.remote_required_missing); return@Button
                     }

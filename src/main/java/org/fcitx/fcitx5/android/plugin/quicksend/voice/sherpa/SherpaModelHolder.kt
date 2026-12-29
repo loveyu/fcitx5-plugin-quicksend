@@ -53,6 +53,7 @@ object SherpaModelHolder {
     private var loadedModelDir: File? = null
     private var loadedNames: SherpaModelNames? = null
     private var loadedConfigSig: String? = null
+    private var generation: Long = 0L
 
     /** 获取或加载模型并借出一次会话租约；调用方必须在 native 线程彻底结束访问后调用 [Lease.release]。 */
     suspend fun acquire(
@@ -61,88 +62,108 @@ object SherpaModelHolder {
         config: RecognitionConfig = RecognitionConfig()
     ): Lease = withContext(Dispatchers.IO) {
         val sig = config.toSignature()
-        val managed: ManagedRecognizer
-        var toDispose: OnlineRecognizer? = null
+        var existingMatch: ManagedRecognizer? = null
+        var genAtStart = 0L
         synchronized(lock) {
             val existing = current
             if (existing != null && !existing.retired &&
                 loadedModelDir == modelDir && loadedNames == names && loadedConfigSig == sig
             ) {
                 existing.activeSessions++
-                managed = existing
+                existingMatch = existing
+            } else {
+                genAtStart = generation
+            }
+        }
+        if (existingMatch != null) {
+            val matched = existingMatch!!
+            return@withContext Lease(matched.instance) { releaseLease(matched) }
+        }
+
+        // 耗时原生模型加载放在锁外执行，避免阻塞 releaseAsync / releaseLease 1~5s
+        VoiceLog.i(TAG, "loading model from $modelDir (config=$sig)")
+        val files = SherpaModelFiles.resolve(modelDir, names)
+        val recognizerConfig = OnlineRecognizerConfig(
+            modelConfig = OnlineModelConfig(
+                transducer = OnlineTransducerModelConfig(
+                    encoder = files.encoder,
+                    decoder = files.decoder,
+                    joiner = files.joiner
+                ),
+                tokens = files.tokens,
+                numThreads = config.numThreads,
+                debug = false,
+                provider = config.provider
+            ),
+            enableEndpoint = true,
+            decodingMethod = config.decodingMethod,
+            maxActivePaths = config.maxActivePaths,
+            blankPenalty = config.blankPenalty,
+            endpointConfig = EndpointConfig(
+                rule1 = EndpointRule(false, 2.4f, 0.0f),
+                rule2 = EndpointRule(true, config.endpointSilence, 0.0f),
+                rule3 = EndpointRule(false, 0.0f, config.endpointMaxUtterance)
+            )
+        )
+        val newInstance = OnlineRecognizer(config = recognizerConfig)
+        val created = ManagedRecognizer(newInstance)
+
+        var toDispose: OnlineRecognizer? = null
+        val chosen: ManagedRecognizer
+        synchronized(lock) {
+            val existing = current
+            if (existing != null && !existing.retired &&
+                loadedModelDir == modelDir && loadedNames == names && loadedConfigSig == sig
+            ) {
+                // 并发加载同一配置时复用已入槽实例，释放本次重复构造的实例
+                existing.activeSessions++
+                chosen = existing
+                toDispose = newInstance
             } else {
                 if (existing != null) {
                     existing.retired = true
                     if (existing.activeSessions == 0) {
                         toDispose = existing.instance
                     }
-                    current = null
-                    loadedModelDir = null
-                    loadedNames = null
-                    loadedConfigSig = null
                 }
-                VoiceLog.i(TAG, "loading model from $modelDir (config=$sig)")
-                val files = SherpaModelFiles.resolve(modelDir, names)
-                val recognizerConfig = OnlineRecognizerConfig(
-                    modelConfig = OnlineModelConfig(
-                        transducer = OnlineTransducerModelConfig(
-                            encoder = files.encoder,
-                            decoder = files.decoder,
-                            joiner = files.joiner
-                        ),
-                        tokens = files.tokens,
-                        numThreads = config.numThreads,
-                        debug = false,
-                        provider = config.provider
-                    ),
-                    enableEndpoint = true,
-                    decodingMethod = config.decodingMethod,
-                    maxActivePaths = config.maxActivePaths,
-                    blankPenalty = config.blankPenalty,
-                    endpointConfig = EndpointConfig(
-                        rule1 = EndpointRule(false, 2.4f, 0.0f),
-                        rule2 = EndpointRule(true, config.endpointSilence, 0.0f),
-                        rule3 = EndpointRule(false, 0.0f, config.endpointMaxUtterance)
-                    )
-                )
-                val created = ManagedRecognizer(OnlineRecognizer(config = recognizerConfig))
                 created.activeSessions = 1
-                current = created
-                loadedModelDir = modelDir
-                loadedNames = names
-                loadedConfigSig = sig
-                VoiceLog.i(TAG, "model loaded into memory")
-                managed = created
+                // 若加载期间已被 releaseAsync 递增代次，仍允许本次租约正常使用，结束时自动释放
+                if (generation != genAtStart) {
+                    created.retired = true
+                } else {
+                    current = created
+                    loadedModelDir = modelDir
+                    loadedNames = names
+                    loadedConfigSig = sig
+                }
+                chosen = created
             }
         }
-        toDispose?.let { runCatching { it.release() } }
-        Lease(managed.instance) { releaseLease(managed) }
+        VoiceLog.i(TAG, "model loaded into memory")
+        toDispose?.let { disposeAsync(it, "superseded model released") }
+        Lease(chosen.instance) { releaseLease(chosen) }
     }
 
     /**
-     * 异步释放当前加载的模型（不阻塞主线程，且等待活跃会话全部退出后再释放原生句柄）。
+     * 同步标记当前模型退役并在后台释放（锁内仅做微秒级状态切换，消除异步获锁乱序 retire 新模型的竞态）。
      */
     fun releaseAsync() {
-        ioScope.launch {
-            var toDispose: OnlineRecognizer? = null
-            synchronized(lock) {
-                val existing = current ?: return@launch
-                existing.retired = true
-                current = null
-                loadedModelDir = null
-                loadedNames = null
-                loadedConfigSig = null
-                if (existing.activeSessions == 0) {
-                    toDispose = existing.instance
-                } else {
-                    VoiceLog.i(TAG, "model retired, deferring native release (active=${existing.activeSessions})")
-                }
-            }
-            if (toDispose != null) {
-                runCatching { toDispose!!.release() }
-                VoiceLog.i(TAG, "model released")
+        var toDispose: OnlineRecognizer? = null
+        synchronized(lock) {
+            generation++
+            val existing = current ?: return
+            existing.retired = true
+            current = null
+            loadedModelDir = null
+            loadedNames = null
+            loadedConfigSig = null
+            if (existing.activeSessions == 0) {
+                toDispose = existing.instance
+            } else {
+                VoiceLog.i(TAG, "model retired, deferring native release (active=${existing.activeSessions})")
             }
         }
+        toDispose?.let { disposeAsync(it, "model released") }
     }
 
     private fun releaseLease(managed: ManagedRecognizer) {
@@ -155,11 +176,13 @@ object SherpaModelHolder {
                 toDispose = managed.instance
             }
         }
-        if (toDispose != null) {
-            ioScope.launch {
-                runCatching { toDispose!!.release() }
-                VoiceLog.i(TAG, "deferred model released")
-            }
+        toDispose?.let { disposeAsync(it, "deferred model released") }
+    }
+
+    private fun disposeAsync(instance: OnlineRecognizer, logMsg: String) {
+        ioScope.launch {
+            runCatching { instance.release() }
+            VoiceLog.i(TAG, logMsg)
         }
     }
 

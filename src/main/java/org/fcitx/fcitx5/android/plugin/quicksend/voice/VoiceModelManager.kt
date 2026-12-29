@@ -9,13 +9,22 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Request
+import okhttp3.Response
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
@@ -64,26 +73,31 @@ object VoiceModelManager {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val ioMutex = Mutex()
     private val _state = MutableStateFlow<DownloadState>(DownloadState.Idle)
     val state: StateFlow<DownloadState> = _state.asStateFlow()
     private var job: Job? = null
 
     /** 启动下载（若进行中则先取消）。状态经 [state] 流出。 */
     fun download(context: Context, baseUrl: String, names: SherpaModelNames, proxy: ProxyConfig) {
-        job?.cancel()
+        val appCtx = context.applicationContext
+        val prev = job
         VoiceLog.i(
             TAG,
             "download: baseUrl=${baseUrl.trimEnd('/')}, proxy=${if (proxy.enabled) "${proxy.type} ${proxy.host}:${proxy.port}" else "none"}"
         )
         job = scope.launch {
+            prev?.cancelAndJoin()
             _state.value = DownloadState.Downloading(0)
             try {
-                if (baseUrl.endsWith(".tar.bz2", ignoreCase = true)) {
-                    downloadAndExtractTarBz2(context, baseUrl, names, proxy)
-                } else {
-                    downloadIndividualFiles(context, baseUrl.trimEnd('/'), names, proxy)
+                ioMutex.withLock {
+                    if (baseUrl.endsWith(".tar.bz2", ignoreCase = true)) {
+                        downloadAndExtractTarBz2(appCtx, baseUrl, names, proxy)
+                    } else {
+                        downloadIndividualFiles(appCtx, baseUrl.trimEnd('/'), names, proxy)
+                    }
                 }
-                val ready = isReady(context, names)
+                val ready = isReady(appCtx, names)
                 _state.value = if (ready) DownloadState.Ready
                 else DownloadState.Failed("Model files incomplete after download")
                 VoiceLog.i(TAG, "download finished, ready=$ready")
@@ -104,18 +118,24 @@ object VoiceModelManager {
     }
 
     fun delete(context: Context, names: SherpaModelNames = SherpaModelNames()) {
-        job?.cancel()
-        job = null
-        val dir = modelDir(context)
-        (names.all() + names.all().map { "$it.part" } + listOf("model.tar.bz2.part"))
-            .forEach { runCatching { File(dir, it).delete() } }
-        _state.value = DownloadState.Idle
+        val appCtx = context.applicationContext
+        val prev = job
+        job = scope.launch {
+            prev?.cancelAndJoin()
+            ioMutex.withLock {
+                val dir = modelDir(appCtx)
+                (names.all() + names.all().map { "$it.part" } + listOf("model.tar.bz2.part"))
+                    .forEach { runCatching { File(dir, it).delete() } }
+            }
+            _state.value = DownloadState.Idle
+        }
     }
 
     /** 下载完成或删除后，刷新就绪态（设置页 onResume 调用）。 */
     fun refresh(context: Context, names: SherpaModelNames = SherpaModelNames()) {
+        val appCtx = context.applicationContext
         if (_state.value !is DownloadState.Downloading) {
-            _state.value = if (isReady(context, names)) DownloadState.Ready else DownloadState.Idle
+            _state.value = if (isReady(appCtx, names)) DownloadState.Ready else DownloadState.Idle
         }
     }
 
@@ -128,24 +148,25 @@ object VoiceModelManager {
         val dir = modelDir(context)
         dir.mkdirs()
         val client = VoiceHttp.client(proxy)
-        val total = contentLength(client, url)
+        var total = contentLength(client, url)
         VoiceLog.i(TAG, "download tar.bz2: $url, total≈$total bytes → ${dir.absolutePath}")
 
         val tmp = File(dir, "model.tar.bz2.part")
         var downloaded = 0L
-        streamToFile(client, url, tmp) { delta ->
-            downloaded += delta
-            if (total > 0L) {
-                val pct = (downloaded * 100 / total).toInt().coerceIn(0, 100)
-                _state.value = DownloadState.Downloading(pct, "下载中 $pct%")
-            } else {
-                _state.value = DownloadState.Downloading(-1, "下载中 ${downloaded / 1024} KB")
-            }
-        }
-        VoiceLog.i(TAG, "download done (${tmp.length()} bytes), extracting...")
-        _state.value = DownloadState.Downloading(-1, "解压中…")
-
         try {
+            streamToFile(client, url, tmp, onContentLength = { len ->
+                if (total <= 0L && len > 0L) total = len
+            }) { delta ->
+                downloaded += delta
+                if (total > 0L) {
+                    val pct = (downloaded * 100 / total).toInt().coerceIn(0, 100)
+                    _state.value = DownloadState.Downloading(pct, "下载中 $pct%")
+                } else {
+                    _state.value = DownloadState.Downloading(-1, "下载中 ${downloaded / 1024} KB")
+                }
+            }
+            VoiceLog.i(TAG, "download done (${tmp.length()} bytes), extracting...")
+            _state.value = DownloadState.Downloading(-1, "解压中…")
             extractTarBz2(tmp, dir, names)
             VoiceLog.i(TAG, "extraction complete")
         } finally {
@@ -153,7 +174,7 @@ object VoiceModelManager {
         }
     }
 
-    /** 解压 .tar.bz2 → [destDir]，仅提取 [names.all()] 中安全文件名，写入 .part 后整组原子替换。 */
+    /** 解压 .tar.bz2 → [destDir]，仅提取 [names.all()] 中的普通文件，写入 .part 后整组原子替换。 */
     private suspend fun extractTarBz2(archive: File, destDir: File, names: SherpaModelNames) =
         withContext(Dispatchers.IO) {
             val wanted = names.all().map { SherpaModelNames.sanitizeFileName(it, it) }.toSet()
@@ -166,7 +187,8 @@ object VoiceModelManager {
                         while (true) {
                             ensureActive()
                             val entry: TarArchiveEntry = tarIn.nextEntry ?: break
-                            if (entry.isDirectory) continue
+                            // 仅提取普通文件，跳过目录/软链/硬链防止覆盖真文件
+                            if (!entry.isFile) continue
                             val name = File(entry.name).name
                             if (name !in wanted) continue
                             val part = File(destDir, "$name.part")
@@ -222,18 +244,22 @@ object VoiceModelManager {
             val target = File(dir, name)
             val part = File(dir, "$name.part")
             VoiceLog.d(TAG, "download file: $name")
-            streamToFile(client, "$baseUrl/$name", part) { delta ->
-                downloaded += delta
-                if (total > 0L) {
-                    val pct = (downloaded * 100 / total).toInt().coerceIn(0, 100)
-                    _state.value = DownloadState.Downloading(pct, "下载中 ($pct%) · $name · ${i + 1}/$count")
-                } else {
-                    _state.value = DownloadState.Downloading(-1, "下载中 · $name · ${i + 1}/$count")
+            try {
+                streamToFile(client, "$baseUrl/$name", part) { delta ->
+                    downloaded += delta
+                    if (total > 0L) {
+                        val pct = (downloaded * 100 / total).toInt().coerceIn(0, 100)
+                        _state.value = DownloadState.Downloading(pct, "下载中 ($pct%) · $name · ${i + 1}/$count")
+                    } else {
+                        _state.value = DownloadState.Downloading(-1, "下载中 · $name · ${i + 1}/$count")
+                    }
                 }
-            }
-            if (target.exists()) target.delete()
-            if (!part.renameTo(target)) {
-                throw IOException("Failed to finalize $name")
+                if (target.exists()) target.delete()
+                if (!part.renameTo(target)) {
+                    throw IOException("Failed to finalize $name")
+                }
+            } finally {
+                if (part.exists()) runCatching { part.delete() }
             }
             VoiceLog.d(TAG, "download file done: $name (${target.length()} bytes)")
         }
@@ -251,12 +277,27 @@ object VoiceModelManager {
         client: okhttp3.OkHttpClient,
         url: String,
         dest: File,
+        onContentLength: (Long) -> Unit = {},
         onProgress: (Long) -> Unit
     ) = withContext(Dispatchers.IO) {
-        val response = client.newCall(Request.Builder().url(url).build()).execute()
+        val call = client.newCall(Request.Builder().url(url).build())
+        val response = suspendCancellableCoroutine<Response> { cont ->
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) cont.resume(response) else response.close()
+                }
+            })
+        }
         response.use { resp ->
             if (!resp.isSuccessful) throw IOException("HTTP ${resp.code} for $url")
-            val input = resp.body?.byteStream() ?: throw IOException("Empty body for $url")
+            val body = resp.body ?: throw IOException("Empty body for $url")
+            val len = body.contentLength()
+            if (len > 0L) onContentLength(len)
+            val input = body.byteStream()
             dest.outputStream().use { out ->
                 val buf = ByteArray(64 * 1024)
                 while (true) {

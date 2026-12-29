@@ -16,7 +16,7 @@ class AppLogTest {
 
     @Test
     fun redactSensitive_masksUrlUserInfoQuerySecretsAndAuthHeaders() {
-        val raw = "proxy=socks5://alice:s3cr3t@127.0.0.1:1080 " +
+        val raw = "proxy=socks4://alice:s3cr3t@127.0.0.1:1080 " +
             "url=wss://example.com/ws?token=abc123&engine=16k_zh&signature=xyz%3D " +
             "Authorization: Bearer top-secret-token"
         val redacted = AppLog.redactSensitive(raw)
@@ -26,7 +26,7 @@ class AppLogTest {
         assertFalse(redacted.contains("abc123"))
         assertFalse(redacted.contains("xyz%3D"))
         assertFalse(redacted.contains("top-secret-token"))
-        assertTrue(redacted.contains("socks5://***@127.0.0.1:1080"))
+        assertTrue(redacted.contains("socks4://***@127.0.0.1:1080"))
         assertTrue(redacted.contains("token=***"))
         assertTrue(redacted.contains("engine=16k_zh"))
         assertTrue(redacted.contains("signature=***"))

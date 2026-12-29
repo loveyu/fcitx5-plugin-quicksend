@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.core.content.ContextCompat
 import org.fcitx.fcitx5.android.plugin.quicksend.ui.theme.QuickSendTheme
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.remote.ui.RemoteAsrSettingsScreen
@@ -21,6 +22,7 @@ class RemoteAsrSettingsActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         // 测试需要录音权限；预先请求，避免测试时被拦截
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED

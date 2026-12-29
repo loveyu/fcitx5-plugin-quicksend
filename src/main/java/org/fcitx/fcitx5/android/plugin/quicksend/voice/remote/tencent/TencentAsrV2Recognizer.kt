@@ -69,8 +69,8 @@ class TencentAsrV2Recognizer(private val config: TencentAsrV2Backend) :
         val code = obj.optInt("code", 0)
         if (code != 0) {
             val msg = obj.optString("message", "tencent asr error $code")
-            // 4008（音频分片等待超时）属可恢复的业务级超时 → 软结束本轮，不判远端不可用。
-            if (code == 4008 && isRecoverableTimeout(msg)) {
+            // 4008（音频分片等待超时）直接按错误码软结束本轮（服务端常返回中文提示，不依赖英文子串）
+            if (code == 4008) {
                 VoiceLog.w(tag, "tencent recoverable timeout ($code): $msg → soft finalize")
                 markFinal(RecognitionEvent.Final(lastPartialText))
                 return

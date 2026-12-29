@@ -145,6 +145,16 @@ class SherpaRecognizer(
                 lastPartial = text
                 eventChannel.trySend(RecognitionEvent.Partial(text))
             }
+            if (rec.isEndpoint(st)) {
+                VoiceLog.i(TAG, "native: endpoint detected (len=${lastPartial.length})")
+                if (lastPartial.isNotEmpty()) {
+                    commitFinal = true
+                    running = false
+                    break
+                } else {
+                    rec.reset(st)
+                }
+            }
         }
     }
 

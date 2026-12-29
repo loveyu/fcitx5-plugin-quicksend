@@ -7,11 +7,14 @@ package org.fcitx.fcitx5.android.plugin.quicksend.voice.remote.alibaba
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.Locale
 import java.util.SimpleTimeZone
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import org.fcitx.fcitx5.android.plugin.quicksend.voice.ErrorKind
+import org.fcitx.fcitx5.android.plugin.quicksend.voice.RemoteAsrException
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.VoiceLog
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.net.ProxyConfig
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.net.VoiceHttp
@@ -77,7 +80,17 @@ object AlibabaCreateToken {
                 val rawBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     VoiceLog.w(TAG, "CreateToken HTTP ${response.code}: ${rawBody.take(120)}")
-                    return null
+                    when (response.code) {
+                        400, 401, 403 -> throw RemoteAsrException(
+                            "Alibaba CreateToken auth failed (HTTP ${response.code})",
+                            ErrorKind.RemoteAuth
+                        )
+                        in 500..599 -> throw RemoteAsrException(
+                            "Alibaba CreateToken server busy (HTTP ${response.code})",
+                            ErrorKind.RemoteOverload
+                        )
+                        else -> return null
+                    }
                 }
                 val obj = org.json.JSONObject(rawBody)
                 val tokenObj = obj.optJSONObject("Token") ?: return null
@@ -86,18 +99,23 @@ object AlibabaCreateToken {
                 if (id.isEmpty() || expireTime == 0L) null
                 else TokenResult(id, expireTime)
             }
+        } catch (e: RemoteAsrException) {
+            throw e
         } catch (e: Exception) {
             VoiceLog.w(TAG, "CreateToken failed: ${e.javaClass.simpleName}: ${e.message}")
             null
         }
     }
 
-    private fun canonicalizedQuery(params: Map<String, String>): String {
+    internal fun canonicalizedQuery(params: Map<String, String>): String {
         val sorted = params.entries.sortedBy { it.key }
         return sorted.joinToString("&") { (k, v) ->
             "${percentEncode(k)}=${percentEncode(v)}"
         }
     }
+
+    internal fun buildStringToSign(params: Map<String, String>): String =
+        "GET&%2F&${percentEncode(canonicalizedQuery(params))}"
 
     internal fun percentEncode(value: String): String {
         return URLEncoder.encode(value, UTF8)
@@ -113,19 +131,19 @@ object AlibabaCreateToken {
     }
 
     internal fun iso8601Utc(): String {
-        val df = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'")
+        val df = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
         df.timeZone = SimpleTimeZone(0, "GMT")
         return df.format(Date())
     }
 
     internal fun uuid(): String = UUID.randomUUID().toString()
 
-    /** Token 获取结果，id 为空/expireTime 为 0 表示失败。 */
+    /** Token 获取结果，id 为空/expireTime 为 0 表示失败；预留 60s 提前刷新窗口。 */
     data class TokenResult(
         val id: String,
         /** Token 过期时间戳（秒）。 */
         val expireTime: Long,
     ) {
-        val isValid: Boolean get() = id.isNotEmpty() && expireTime > System.currentTimeMillis() / 1000
+        val isValid: Boolean get() = id.isNotEmpty() && expireTime - 60L > System.currentTimeMillis() / 1000
     }
 }

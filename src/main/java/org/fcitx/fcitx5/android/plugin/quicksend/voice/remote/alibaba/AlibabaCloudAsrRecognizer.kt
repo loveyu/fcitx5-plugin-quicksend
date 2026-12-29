@@ -53,7 +53,7 @@ class AlibabaCloudAsrRecognizer(private val config: AlibabaCloudAsrBackend) :
     override val requiresListeningState: Boolean = true
 
     /** StartTranscription 发出的 task_id，StopTranscription 时回传匹配。 */
-    private var taskId: String = ""
+    @Volatile private var taskId: String = ""
 
     override suspend fun buildRequest(): Request {
         val baseUrl = config.url.trim()
@@ -146,6 +146,14 @@ class AlibabaCloudAsrRecognizer(private val config: AlibabaCloudAsrBackend) :
         if (status != 0 && status != 20000000) {
             val statusText = header?.optString("status_text", "unknown error") ?: "unknown error"
             VoiceLog.w(tag, "alibaba error status=$status: $statusText")
+            // 40000004 为客户端空闲超时 → 软结束保留已识别内容
+            if (status == 40000004) {
+                markFinal(RecognitionEvent.Final(lastPartialText))
+                return
+            }
+            if (status == 40000001 && config.accessKeyId.isNotBlank()) {
+                tokenCache.remove(config.accessKeyId)
+            }
             val kind = classifyStatusCode(status)
             failSession(
                 RemoteAsrException("alibaba asr $status: $statusText", kind),
@@ -197,10 +205,10 @@ class AlibabaCloudAsrRecognizer(private val config: AlibabaCloudAsrBackend) :
 
     private fun classifyStatusCode(status: Int): ErrorKind = when (status) {
         40000001 -> ErrorKind.RemoteAuth       // Token 过期/无效
-        40000002 -> ErrorKind.Generic           // 消息无效
-        40000003 -> ErrorKind.Generic           // 参数无效
-        40000005 -> ErrorKind.RemoteOverload    // 并发过多
-        40000010 -> ErrorKind.RemoteOverload    // 试用期结束 / 欠费
+        40000002 -> ErrorKind.Generic          // 消息无效
+        40000003 -> ErrorKind.Generic          // 参数无效
+        40000005 -> ErrorKind.RemoteOverload   // 并发过多
+        40000010 -> ErrorKind.RemoteAuth       // 试用期结束 / 欠费（与腾讯 4004/4005 语义统一）
         else -> ErrorKind.Generic
     }
 

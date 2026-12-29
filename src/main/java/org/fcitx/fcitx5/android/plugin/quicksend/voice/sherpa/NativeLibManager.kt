@@ -10,13 +10,22 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Request
+import okhttp3.Response
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import org.fcitx.fcitx5.android.plugin.quicksend.BuildConfig
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.DownloadState
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.VoiceLog
@@ -96,23 +105,28 @@ object NativeLibManager {
     // ── 下载状态流 ────────────────────────────────────────────────────────────
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val ioMutex = Mutex()
     private val _state = MutableStateFlow<DownloadState>(DownloadState.Idle)
     val state: StateFlow<DownloadState> = _state.asStateFlow()
     private var job: Job? = null
 
     /** 启动下载（若进行中先取消）。状态经 [state] 流出。 */
     fun download(context: Context, url: String, proxy: ProxyConfig) {
-        job?.cancel()
+        val appCtx = context.applicationContext
+        val prev = job
         val effective = url.trim().ifBlank { defaultUrl() }
         VoiceLog.i(
             TAG,
             "download: url=$effective, abi=$deviceAbi, proxy=${if (proxy.enabled) "${proxy.type} ${proxy.host}:${proxy.port}" else "none"}"
         )
         job = scope.launch {
+            prev?.cancelAndJoin()
             _state.value = DownloadState.Downloading(0)
             try {
-                downloadAndExtract(context, effective, proxy)
-                val ready = isReady(context)
+                ioMutex.withLock {
+                    downloadAndExtract(appCtx, effective, proxy)
+                }
+                val ready = isReady(appCtx)
                 _state.value = if (ready) DownloadState.Ready
                 else DownloadState.Failed("Native libs incomplete after download")
                 VoiceLog.i(TAG, "download finished, ready=$ready")
@@ -133,18 +147,24 @@ object NativeLibManager {
     }
 
     fun delete(context: Context) {
-        job?.cancel()
-        job = null
-        val dir = libDir(context)
-        EXPECTED_LIBS.forEach { runCatching { File(dir, it).delete() } }
-        runCatching { markerFile(context).delete() }
-        _state.value = DownloadState.Idle
+        val appCtx = context.applicationContext
+        val prev = job
+        job = scope.launch {
+            prev?.cancelAndJoin()
+            ioMutex.withLock {
+                val dir = libDir(appCtx)
+                EXPECTED_LIBS.forEach { runCatching { File(dir, it).delete() } }
+                runCatching { markerFile(appCtx).delete() }
+            }
+            _state.value = DownloadState.Idle
+        }
     }
 
     /** 刷新就绪态（设置页 onResume 调用）。 */
     fun refresh(context: Context) {
+        val appCtx = context.applicationContext
         if (_state.value !is DownloadState.Downloading) {
-            _state.value = if (isReady(context)) DownloadState.Ready else DownloadState.Idle
+            _state.value = if (isReady(appCtx)) DownloadState.Ready else DownloadState.Idle
         }
     }
 
@@ -152,13 +172,15 @@ object NativeLibManager {
         val dir = libDir(context)
         dir.mkdirs()
         val client = VoiceHttp.client(proxy)
-        val total = contentLength(client, url)
+        var total = contentLength(client, url)
         VoiceLog.i(TAG, "download zip: $url, total≈$total bytes → ${dir.absolutePath}")
 
         val tmp = File(context.cacheDir, "native_lib_${System.currentTimeMillis()}.zip")
         var downloaded = 0L
         try {
-            streamToFile(client, url, tmp) { delta ->
+            streamToFile(client, url, tmp, onContentLength = { len ->
+                if (total <= 0L && len > 0L) total = len
+            }) { delta ->
                 downloaded += delta
                 if (total > 0L) {
                     val pct = (downloaded * 100 / total).toInt().coerceIn(0, 100)
@@ -277,18 +299,21 @@ object NativeLibManager {
 
     // ── 加载 ──────────────────────────────────────────────────────────────────
 
-    /** 加载已下载的 .so；返回 [LoadResult]。 */
+    /** 加载已下载的 .so；返回 [LoadResult]。通过 [ioMutex] 与后台替换/删除互斥。 */
     suspend fun loadIfReady(context: Context): LoadResult = withContext(Dispatchers.IO) {
-        val version = downloadedVersion(context)
-            ?: return@withContext LoadResult.NotDownloaded
-        val ok = NativeLibLoader.ensureLoaded(context, libDir(context), version)
-        when {
-            ok -> LoadResult.Loaded
-            NativeLibLoader.isLoaded -> LoadResult.NeedsRestart(
-                loaded = NativeLibLoader.loadedVersion(),
-                downloaded = version
-            )
-            else -> LoadResult.Failed(NativeLibLoader.lastError ?: "Native lib load failed (see log)")
+        val appCtx = context.applicationContext
+        ioMutex.withLock {
+            val version = downloadedVersion(appCtx)
+                ?: return@withLock LoadResult.NotDownloaded
+            val ok = NativeLibLoader.ensureLoaded(appCtx, libDir(appCtx), version)
+            when {
+                ok -> LoadResult.Loaded
+                NativeLibLoader.isLoaded -> LoadResult.NeedsRestart(
+                    loaded = NativeLibLoader.loadedVersion(),
+                    downloaded = version
+                )
+                else -> LoadResult.Failed(NativeLibLoader.lastError ?: "Native lib load failed (see log)")
+            }
         }
     }
 
@@ -305,12 +330,27 @@ object NativeLibManager {
         client: okhttp3.OkHttpClient,
         url: String,
         dest: File,
+        onContentLength: (Long) -> Unit = {},
         onProgress: (Long) -> Unit
     ) = withContext(Dispatchers.IO) {
-        val response = client.newCall(Request.Builder().url(url).build()).execute()
+        val call = client.newCall(Request.Builder().url(url).build())
+        val response = suspendCancellableCoroutine<Response> { cont ->
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) cont.resume(response) else response.close()
+                }
+            })
+        }
         response.use { resp ->
             if (!resp.isSuccessful) throw IOException("HTTP ${resp.code} for $url")
-            val input = resp.body?.byteStream() ?: throw IOException("Empty body for $url")
+            val body = resp.body ?: throw IOException("Empty body for $url")
+            val len = body.contentLength()
+            if (len > 0L) onContentLength(len)
+            val input = body.byteStream()
             dest.outputStream().buffered().use { out ->
                 val buf = ByteArray(64 * 1024)
                 while (true) {

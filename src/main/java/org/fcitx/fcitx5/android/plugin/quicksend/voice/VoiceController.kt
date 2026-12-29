@@ -14,6 +14,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.fcitx.fcitx5.android.common.ipc.IQuickSendService
 
@@ -45,8 +47,9 @@ class VoiceController(
 
     @Volatile private var recognizer: SpeechRecognizer? = null
     @Volatile private var pendingPause = false
-    private var startJob: Job? = null
-    private var collectJob: Job? = null
+    @Volatile private var startJob: Job? = null
+    @Volatile private var collectJob: Job? = null
+    private val backspaceMutex = Mutex()
     private var committedVoiceCharCount = 0
     private var partialBackspaceOffset = 0
     private var rawPartialText = ""
@@ -95,10 +98,15 @@ class VoiceController(
             try {
                 rec.start()
             } catch (cancellation: CancellationException) {
+                collectJob?.cancel()
                 rec.releaseNow()
+                if (recognizer === rec) recognizer = null
                 throw cancellation
             } catch (t: Throwable) {
                 VoiceLog.e(TAG, "recognizer start failed", t)
+                collectJob?.cancel()
+                rec.releaseNow()
+                if (recognizer === rec) recognizer = null
                 // start() 因 WS 升级失败抛 RemoteAsrException 时，透传其分类（auth/overload）。
                 _state.value = VoiceUiState.Error(t.message ?: "启动识别失败", t.errorKind())
                 return@launch
@@ -133,33 +141,38 @@ class VoiceController(
             val adjusted = rawPartialText.dropLast(
                 minOf(partialBackspaceOffset, rawPartialText.length)
             )
-            VoiceLog.d(TAG, "backspace during stream: offset=$partialBackspaceOffset adjusted=\"$adjusted\"")
+            VoiceLog.d(TAG, "backspace during stream: offset=$partialBackspaceOffset len=${adjusted.length}")
             scope.launch {
-                withContext(Dispatchers.IO) {
-                    val r = remote()
-                    if (r != null) runCatching {
-                        r.setComposingText(adjusted)
-                    }.onFailure { VoiceLog.w(TAG, "backspace composing update failed", it) }
-                }
-                val now = _state.value
-                _state.value = if (now is VoiceUiState.Paused) {
-                    VoiceUiState.Paused(adjusted)
-                } else {
-                    VoiceUiState.Partial(adjusted)
+                backspaceMutex.withLock {
+                    withContext(Dispatchers.IO) {
+                        val r = remote()
+                        if (r != null) runCatching {
+                            r.setComposingText(adjusted)
+                        }.onFailure { VoiceLog.w(TAG, "backspace composing update failed", it) }
+                    }
+                    val now = _state.value
+                    when (now) {
+                        is VoiceUiState.Paused -> _state.value = VoiceUiState.Paused(adjusted)
+                        is VoiceUiState.Partial -> _state.value = VoiceUiState.Partial(adjusted)
+                        else -> Unit
+                    }
                 }
             }
             return
         }
         if (committedVoiceCharCount <= 0) return
+        committedVoiceCharCount--
         VoiceLog.d(TAG, "backspace ($committedVoiceCharCount remaining)")
         scope.launch {
-            withContext(Dispatchers.IO) {
-                val r = remote()
-                if (r != null) runCatching {
-                    r.sendKeyDownUpKey(android.view.KeyEvent.KEYCODE_DEL, 0)
-                }.onFailure { VoiceLog.w(TAG, "backspace failed", it) }
+            backspaceMutex.withLock {
+                val ok = withContext(Dispatchers.IO) {
+                    val r = remote() ?: return@withContext false
+                    runCatching { r.sendKeyDownUpKey(android.view.KeyEvent.KEYCODE_DEL, 0) }
+                        .onFailure { VoiceLog.w(TAG, "backspace failed", it) }
+                        .getOrDefault(false)
+                }
+                if (!ok) committedVoiceCharCount++
             }
-            committedVoiceCharCount--
         }
     }
 
@@ -227,11 +240,14 @@ class VoiceController(
 
     fun finish() {
         VoiceLog.i(TAG, "finish requested")
+        val current = _state.value
         val rec = recognizer
-        if (rec == null) {
-            // 仍在初始化阶段尚未创建识别器：直接取消启动并结束会话，避免永久卡在 Finishing
+        if (rec == null || current is VoiceUiState.Initializing || current is VoiceUiState.Error) {
+            // 初始化中或错误态点完成：直接取消启动并回收识别器，避免永久卡在 Finishing
             startJob?.cancel()
             startJob = null
+            rec?.releaseNow()
+            recognizer = null
             endSession()
             return
         }

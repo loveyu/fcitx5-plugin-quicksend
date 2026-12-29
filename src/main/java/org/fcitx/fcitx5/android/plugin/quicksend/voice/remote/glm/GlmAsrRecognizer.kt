@@ -14,6 +14,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -22,11 +23,13 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.asRequestBody
+import okhttp3.RequestBody
+import okio.BufferedSink
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.ErrorKind
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.RecognitionEvent
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.RemoteAsrException
@@ -38,8 +41,6 @@ import org.fcitx.fcitx5.android.plugin.quicksend.voice.net.applyProxy
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.remote.GlmAsrBackend
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
-import java.io.File
-import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
@@ -84,6 +85,8 @@ class GlmAsrRecognizer(private val config: GlmAsrBackend) : SpeechRecognizer {
 
     override suspend fun start() {
         if (started) return
+        require(config.apiKey.isNotBlank()) { "glm apiKey is empty" }
+        require(config.baseUrl.isNotBlank()) { "glm baseUrl is empty" }
         VoiceLog.i(TAG, "start: recording")
         running = true
         started = true
@@ -103,6 +106,17 @@ class GlmAsrRecognizer(private val config: GlmAsrBackend) : SpeechRecognizer {
                             withContext(Dispatchers.IO) { uploadAndParse(pcm, finalMode = false) }
                         } catch (e: CancellationException) {
                             throw e
+                        } catch (e: RemoteAsrException) {
+                            // 预览期发现明确鉴权或服务端过载，立即中断并上报，避免用户说完才丢音频
+                            if (e.kind == ErrorKind.RemoteAuth || e.kind == ErrorKind.RemoteOverload) {
+                                VoiceLog.e(TAG, "preview fatal error (${e.kind}): ${e.message}")
+                                running = false
+                                finalTriggered.set(true)
+                                nativeThread?.interrupt()
+                                eventChannel.trySend(RecognitionEvent.Error(e, e.kind))
+                                return@launch
+                            }
+                            VoiceLog.w(TAG, "preview upload failed", e)
                         } catch (e: Throwable) {
                             VoiceLog.w(TAG, "preview upload failed", e)
                         }
@@ -120,6 +134,8 @@ class GlmAsrRecognizer(private val config: GlmAsrBackend) : SpeechRecognizer {
             val ar = createAudioRecord()
             if (ar.state != AudioRecord.STATE_INITIALIZED) {
                 runCatching { ar.release() }
+                running = false
+                previewJob?.cancel()
                 eventChannel.trySend(RecognitionEvent.Error(IllegalStateException("AudioRecord init failed")))
                 return
             }
@@ -152,18 +168,25 @@ class GlmAsrRecognizer(private val config: GlmAsrBackend) : SpeechRecognizer {
         } catch (_: InterruptedException) {
             // 释放/关闭主动中断暂停等待，正常退出
         } catch (e: Throwable) {
+            running = false
+            previewJob?.cancel()
             VoiceLog.e(TAG, "recording error", e)
             eventChannel.trySend(RecognitionEvent.Error(e))
         } finally {
+            running = false
+            if (!reachedLimit) {
+                previewJob?.cancel()
+            }
             runCatching { record?.release() }
             record = null
         }
 
         // 达到 30s 录音上限时自动触发最终上传，避免录音静默停止但界面仍显示聆听中
         if (reachedLimit && finalTriggered.compareAndSet(false, true)) {
-            previewJob?.cancel()
+            val prev = previewJob
             previewJob = null
             previewScope.launch {
+                prev?.cancelAndJoin()
                 val pcmBytes: ByteArray = synchronized(audioBuffer) { audioBuffer.toByteArray() }
                 started = false
                 if (pcmBytes.isEmpty()) {
@@ -186,14 +209,18 @@ class GlmAsrRecognizer(private val config: GlmAsrBackend) : SpeechRecognizer {
     }
 
     override suspend fun stop() {
-        if (!started) return
         if (!finalTriggered.compareAndSet(false, true)) return
+        if (!started) {
+            eventChannel.trySend(RecognitionEvent.Final(""))
+            return
+        }
         val totalBytes = synchronized(audioBuffer) { audioBuffer.size() }
         VoiceLog.i(TAG, "stop: uploading $totalBytes bytes")
         running = false
-        previewJob?.cancel()
+        val prev = previewJob
         previewJob = null
         activeCall?.cancel()
+        prev?.cancelAndJoin()
         nativeThread?.interrupt()
         awaitNativeThread()
         nativeThread = null
@@ -271,140 +298,119 @@ class GlmAsrRecognizer(private val config: GlmAsrBackend) : SpeechRecognizer {
      * 避免在最终结果之后平添一条过时 partial。
      */
     private fun uploadAndParse(pcmBytes: ByteArray, finalMode: Boolean = true) {
-        val wavFile = pcmToWavFile(pcmBytes)
-        if (finalMode) {
-            eventChannel.trySend(RecognitionEvent.Partial("")) // 触发 UI 进入提交态
-        }
-        try {
-            val requestBody = MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart("file", "audio.wav",
-                    wavFile.asRequestBody("audio/wav".toMediaType()))
-                .addFormDataPart("model", "glm-asr-2512")
-                .addFormDataPart("stream", "true")
-                .apply {
-                    if (config.hotwords.isNotBlank()) {
-                        config.hotwords.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-                            .forEach { addFormDataPart("hotwords", it) }
-                    }
+        val wavBody = pcmToWavRequestBody(pcmBytes)
+        val requestBody = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("file", "audio.wav", wavBody)
+            .addFormDataPart("model", "glm-asr-2512")
+            .addFormDataPart("stream", "true")
+            .apply {
+                if (config.hotwords.isNotBlank()) {
+                    config.hotwords.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                        .forEach { addFormDataPart("hotwords", it) }
                 }
-                .build()
+            }
+            .build()
 
-            val request = Request.Builder()
-                .url("${config.baseUrl.trimEnd('/')}/paas/v4/audio/transcriptions")
-                .addHeader("Authorization", "Bearer ${config.apiKey}")
-                .post(requestBody)
-                .build()
+        val request = Request.Builder()
+            .url("${config.baseUrl.trimEnd('/')}/paas/v4/audio/transcriptions")
+            .addHeader("Authorization", "Bearer ${config.apiKey}")
+            .post(requestBody)
+            .build()
 
-            val call = client.newCall(request)
-            activeCall = call
-            try {
-                call.execute().use { response ->
-                    if (!response.isSuccessful) {
-                        val body = response.body?.string() ?: "HTTP ${response.code}"
-                        val kind = when (response.code) {
-                            401, 403 -> ErrorKind.RemoteAuth
-                            in 500..599 -> ErrorKind.RemoteOverload
-                            else -> ErrorKind.Generic
-                        }
-                        throw RemoteAsrException("glm asr HTTP ${response.code}: $body", kind)
+        val call = client.newCall(request)
+        activeCall = call
+        try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) {
+                    val body = response.body?.string() ?: "HTTP ${response.code}"
+                    val kind = when (response.code) {
+                        401, 403 -> ErrorKind.RemoteAuth
+                        in 500..599 -> ErrorKind.RemoteOverload
+                        else -> ErrorKind.Generic
                     }
-                    response.body?.let { body ->
-                        val sb = StringBuilder()
-                        var finalEmitted = false
-                        body.source().use { source ->
-                            while (!source.exhausted()) {
-                                val line = source.readUtf8Line() ?: break
-                                if (line.startsWith("data: ") && line.length > 6) {
-                                    val data = line.substring(6)
-                                    if (data == "[DONE]") {
-                                        if (finalMode && !finalEmitted) {
-                                            finalEmitted = true
-                                            val finalText = sb.toString()
-                                            VoiceLog.i(TAG, "sse done, final len=${finalText.length}")
-                                            eventChannel.trySend(RecognitionEvent.Final(finalText))
-                                        }
-                                        break
+                    throw RemoteAsrException("glm asr HTTP ${response.code}: $body", kind)
+                }
+                response.body?.let { body ->
+                    val sb = StringBuilder()
+                    var finalEmitted = false
+                    body.source().use { source ->
+                        while (!source.exhausted()) {
+                            val line = source.readUtf8Line() ?: break
+                            if (line.startsWith("data: ") && line.length > 6) {
+                                val data = line.substring(6)
+                                if (data == "[DONE]") {
+                                    if (finalMode && !finalEmitted) {
+                                        finalEmitted = true
+                                        val finalText = sb.toString()
+                                        VoiceLog.i(TAG, "sse done, final len=${finalText.length}")
+                                        eventChannel.trySend(RecognitionEvent.Final(finalText))
                                     }
-                                    try {
-                                        val obj = JSONObject(data)
-                                        val type = obj.optString("type", "")
-                                        val delta = obj.optString("delta", "")
-                                        when (type) {
-                                            "transcript.text.delta" -> {
-                                                if (delta.isNotEmpty()) {
-                                                    sb.append(delta)
-                                                    if (finalMode || running) {
-                                                        VoiceLog.d(TAG, "delta len=${delta.length} → partial len=${sb.length}")
-                                                        eventChannel.trySend(RecognitionEvent.Partial(sb.toString()))
-                                                    }
-                                                }
-                                            }
-                                            "transcript.text.done" -> {
-                                                val finalInDone = obj.optString("text", "")
-                                                if (finalInDone.isNotEmpty()) {
-                                                    sb.setLength(0)
-                                                    sb.append(finalInDone)
-                                                }
-                                                if (finalMode && !finalEmitted) {
-                                                    finalEmitted = true
-                                                    val finalText = sb.toString()
-                                                    VoiceLog.i(TAG, "done, final len=${finalText.length}")
-                                                    eventChannel.trySend(RecognitionEvent.Final(finalText))
-                                                } else if (!finalMode && running) {
+                                    break
+                                }
+                                try {
+                                    val obj = JSONObject(data)
+                                    val type = obj.optString("type", "")
+                                    val delta = obj.optString("delta", "")
+                                    when (type) {
+                                        "transcript.text.delta" -> {
+                                            if (delta.isNotEmpty()) {
+                                                sb.append(delta)
+                                                // finalMode 期间 UI 已处于 Finishing，仅在预览阶段下发 Partial
+                                                if (!finalMode && running) {
+                                                    VoiceLog.d(TAG, "delta len=${delta.length} → partial len=${sb.length}")
                                                     eventChannel.trySend(RecognitionEvent.Partial(sb.toString()))
                                                 }
                                             }
                                         }
-                                    } catch (e: Exception) {
-                                        VoiceLog.w(TAG, "bad sse data: ${data.take(120)}", e)
+                                        "transcript.text.done" -> {
+                                            val finalInDone = obj.optString("text", "")
+                                            if (finalInDone.isNotEmpty()) {
+                                                sb.setLength(0)
+                                                sb.append(finalInDone)
+                                            }
+                                            if (finalMode && !finalEmitted) {
+                                                finalEmitted = true
+                                                val finalText = sb.toString()
+                                                VoiceLog.i(TAG, "done, final len=${finalText.length}")
+                                                eventChannel.trySend(RecognitionEvent.Final(finalText))
+                                            } else if (!finalMode && running) {
+                                                eventChannel.trySend(RecognitionEvent.Partial(sb.toString()))
+                                            }
+                                        }
                                     }
+                                } catch (e: Exception) {
+                                    VoiceLog.w(TAG, "bad sse data: ${data.take(120)}", e)
                                 }
                             }
                         }
-                        if (finalMode && !finalEmitted) {
-                            val finalText = sb.toString()
-                            VoiceLog.i(TAG, "sse eof without [DONE], final len=${finalText.length}")
-                            eventChannel.trySend(RecognitionEvent.Final(finalText))
-                        }
-                    } ?: throw RemoteAsrException("empty response body", ErrorKind.Generic)
-                }
-            } finally {
-                if (activeCall === call) activeCall = null
+                    }
+                    if (finalMode && !finalEmitted) {
+                        val finalText = sb.toString()
+                        VoiceLog.i(TAG, "sse eof without [DONE], final len=${finalText.length}")
+                        eventChannel.trySend(RecognitionEvent.Final(finalText))
+                    }
+                } ?: throw RemoteAsrException("empty response body", ErrorKind.Generic)
             }
         } finally {
-            wavFile.delete()
+            if (activeCall === call) activeCall = null
         }
     }
 
     /**
-     * 原始 PCM16 单声道数据 → 临时 WAV 文件（加 RIFF 头）。
+     * 原始 PCM16 单声道数据 → 内存流式 WAV RequestBody（零临时文件落盘，避免崩溃残留原始语音）。
      */
-    private fun pcmToWavFile(pcm: ByteArray): File {
-        val dataSize = pcm.size
-        val file = File.createTempFile("glm_asr_", ".wav")
-        RandomAccessFile(file, "rw").use { raf ->
-            // RIFF header
-            val header = ByteBuffer.allocate(44).apply {
-                order(ByteOrder.LITTLE_ENDIAN)
-                putInt(0x46464952)                // "RIFF"
-                putInt(36 + dataSize)              // chunk size
-                putInt(0x45564157)                 // "WAVE"
-                putInt(0x20746D66)                 // "fmt "
-                putInt(16)                         // subchunk1 size
-                putShort(1)                        // PCM
-                putShort(1)                        // mono
-                putInt(sampleRate)
-                putInt(sampleRate * 2)             // byte rate (16000 * 1 * 2)
-                putShort(2)                        // block align
-                putShort(16)                       // bits per sample
-                putInt(0x61746164)                 // "data"
-                putInt(dataSize)
-            }.array()
-            raf.write(header)
-            raf.write(pcm)
+    private fun pcmToWavRequestBody(pcm: ByteArray): RequestBody {
+        val header = buildWavHeader(pcm.size, sampleRate)
+        val wavMediaType = "audio/wav".toMediaType()
+        return object : RequestBody() {
+            override fun contentType(): MediaType = wavMediaType
+            override fun contentLength(): Long = header.size.toLong() + pcm.size.toLong()
+            override fun writeTo(sink: BufferedSink) {
+                sink.write(header)
+                sink.write(pcm)
+            }
         }
-        return file
     }
 
     private fun classifyHttpError(t: Throwable): ErrorKind = when {
@@ -447,5 +453,23 @@ class GlmAsrRecognizer(private val config: GlmAsrBackend) : SpeechRecognizer {
         private const val PREVIEW_INTERVAL_MS = 2000L
         /** 预视上传最小 PCM 字节数（1.5s × 16000Hz × 2 = 48000），不足则跳过一次。 */
         private const val MIN_PCM_BYTES_FOR_PREVIEW = 48000
+
+        internal fun buildWavHeader(dataSize: Int, sampleRate: Int): ByteArray =
+            ByteBuffer.allocate(44).apply {
+                order(ByteOrder.LITTLE_ENDIAN)
+                putInt(0x46464952)                // "RIFF"
+                putInt(36 + dataSize)              // chunk size
+                putInt(0x45564157)                 // "WAVE"
+                putInt(0x20746D66)                 // "fmt "
+                putInt(16)                         // subchunk1 size
+                putShort(1)                        // PCM
+                putShort(1)                        // mono
+                putInt(sampleRate)
+                putInt(sampleRate * 2)             // byte rate (sampleRate * 1 * 2)
+                putShort(2)                        // block align
+                putShort(16)                       // bits per sample
+                putInt(0x61746164)                 // "data"
+                putInt(dataSize)
+            }.array()
     }
 }

@@ -53,29 +53,6 @@ class AlibabaCreateTokenTest {
             "SignatureVersion" to "1.0",
             "SignatureNonce" to TEST_NONCE,
         )
-        val query = AlibabaCreateToken.percentEncode(
-            "AccessKeyId=my_access_key_id&" +
-                "Action=CreateToken&" +
-                "Format=JSON&" +
-                "RegionId=cn-shanghai&" +
-                "SignatureMethod=HMAC-SHA1&" +
-                "SignatureNonce=$TEST_NONCE&" +
-                "SignatureVersion=1.0&" +
-                "Timestamp=2019-04-18T08%3A32%3A31Z&" +
-                "Version=2019-02-28"
-        )
-        // canonicalizedQuery 应与文档的规范化请求串编码后一致
-        val expected = query
-        val actual = AlibabaCreateToken.percentEncode(
-            AlibabaCreateToken.percentEncode( // 需要 encodeParameter，也就是直接编码键值对
-                params.toList().sortedBy { it.first }.joinToString("&") { "${it.first}=${it.second}" }
-            )
-        )
-        // 我们只需要验证 canonicalizedQuery 本身（未编码的 queryString）排序正确
-        val canonical = params.toList().sortedBy { it.first }
-            .joinToString("&") { (k, v) ->
-                "${AlibabaCreateToken.percentEncode(k)}=${AlibabaCreateToken.percentEncode(v)}"
-            }
         assertEquals(
             "AccessKeyId=my_access_key_id&" +
                 "Action=CreateToken&" +
@@ -86,7 +63,7 @@ class AlibabaCreateTokenTest {
                 "SignatureVersion=1.0&" +
                 "Timestamp=2019-04-18T08%3A32%3A31Z&" +
                 "Version=2019-02-28",
-            canonical
+            AlibabaCreateToken.canonicalizedQuery(params)
         )
     }
 
@@ -103,12 +80,6 @@ class AlibabaCreateTokenTest {
             "SignatureVersion" to "1.0",
             "SignatureNonce" to TEST_NONCE,
         )
-        val canonical = params.toList().sortedBy { it.first }
-            .joinToString("&") { (k, v) ->
-                "${AlibabaCreateToken.percentEncode(k)}=${AlibabaCreateToken.percentEncode(v)}"
-            }
-        val stringToSign = "GET&%2F&${AlibabaCreateToken.percentEncode(canonical)}"
-
         assertEquals(
             "GET&%2F&AccessKeyId%3Dmy_access_key_id%26" +
                 "Action%3DCreateToken%26" +
@@ -119,7 +90,7 @@ class AlibabaCreateTokenTest {
                 "SignatureVersion%3D1.0%26" +
                 "Timestamp%3D2019-04-18T08%253A32%253A31Z%26" +
                 "Version%3D2019-02-28",
-            stringToSign
+            AlibabaCreateToken.buildStringToSign(params)
         )
     }
 
@@ -136,11 +107,7 @@ class AlibabaCreateTokenTest {
             "SignatureVersion" to "1.0",
             "SignatureNonce" to TEST_NONCE,
         )
-        val canonical = params.toList().sortedBy { it.first }
-            .joinToString("&") { (k, v) ->
-                "${AlibabaCreateToken.percentEncode(k)}=${AlibabaCreateToken.percentEncode(v)}"
-            }
-        val stringToSign = "GET&%2F&${AlibabaCreateToken.percentEncode(canonical)}"
+        val stringToSign = AlibabaCreateToken.buildStringToSign(params)
         val signature = AlibabaCreateToken.hmacSha1Base64(stringToSign, "$TEST_AK_SECRET&")
 
         // 文档给出的预期签名

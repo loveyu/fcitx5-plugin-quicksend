@@ -19,11 +19,10 @@ plugins {
 fun runGitCmd(vararg args: String): String = try {
     val process = ProcessBuilder("git", *args)
         .directory(rootProject.projectDir)
-        .redirectErrorStream(true)
         .start()
     val output = process.inputStream.bufferedReader().readText().trim()
-    process.waitFor()
-    output
+    val exit = process.waitFor()
+    if (exit == 0) output else ""
 } catch (e: Exception) {
     ""
 }
@@ -99,9 +98,10 @@ android {
         val tagName = gitTagName()
         val envVersionName = System.getenv("PLUGIN_VERSION")?.takeIf { it.isNotBlank() }?.let(::normalizeVersionName)
         val envVersionCode = System.getenv("PLUGIN_VERSION_CODE")
-        versionName = envVersionName ?: tagName.ifBlank { "0.0.0-dev" }
+        val resolvedVersionName = envVersionName ?: tagName.ifBlank { "0.0.0-dev" }
+        versionName = resolvedVersionName
         versionCode = envVersionCode?.toIntOrNull()
-            ?: tagToVersionCode(tagName)
+            ?: tagToVersionCode(resolvedVersionName)
             ?: (1_000_000 + gitCommitCount())
 
         // 默认 .so 下载地址：指向本版本 GitHub Release 下按 ABI 拆分的 zip 资产。
@@ -139,7 +139,6 @@ android {
                 ?: localProps.getProperty("signing.storeFile")?.takeIf { it.isNotBlank() }
                 ?: ksProps.getProperty("STORE_FILE")?.takeIf { it.isNotBlank() }
             storeFile = storePath?.let { file(it) }
-            storeType = "PKCS12"
             storePassword = System.getenv("SIGNING_STORE_PASSWORD")?.takeIf { it.isNotBlank() }
                 ?: localProps.getProperty("signing.storePassword")?.takeIf { it.isNotBlank() }
                 ?: ksProps.getProperty("STORE_PASSWORD")

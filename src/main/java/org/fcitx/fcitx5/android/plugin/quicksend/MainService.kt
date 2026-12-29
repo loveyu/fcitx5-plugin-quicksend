@@ -13,13 +13,15 @@ import org.fcitx.fcitx5.android.common.ipc.IQuickSendService
 
 private const val TAG = "QuickSendMainService"
 private val FCITX_APP_ID get() = BuildConfig.FCITX_APP_ID
-private val RECONNECT_DELAYS_MS = longArrayOf(2_000L, 5_000L, 15_000L)
+private val RECONNECT_DELAYS_MS = longArrayOf(2_000L, 5_000L, 15_000L, 30_000L, 60_000L)
 
 /**
  * 插件 Service：fcitx5-android 主程序会 bind 本 Service。
  *
- * 被 bind 时，本服务反向 bind 主程序的 [IQuickSendService]，并将代理存入
- * [RemoteServiceHolder]，供 [QuickSendExecutor] 发送按键 / 文本。
+ * 被 bind 时：
+ * 1. 反向 bind 主程序的 [IQuickSendService] 供 [QuickSendExecutor] 发送按键 / 文本；
+ * 2. 若用户启用了悬浮按钮，以 [Context.BIND_AUTO_CREATE] 托管 [QuickSendOverlayService]，
+ *    规避 Android 12–15 后台上下文调用普通 `startService()` 抛出 `BackgroundServiceStartNotAllowedException`。
  */
 class MainService : Service() {
 
@@ -28,8 +30,19 @@ class MainService : Service() {
 
     private var fcitxBound = false
     private var isBound = false
+    private var overlayBound = false
     private var reconnectAttempts = 0
     private var reconnectRunnable: Runnable? = null
+
+    private val overlayConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName, service: IBinder) {
+            AppLog.i(TAG, "Hosted QuickSendOverlayService via bind")
+        }
+
+        override fun onServiceDisconnected(name: ComponentName) {
+            AppLog.w(TAG, "Hosted QuickSendOverlayService disconnected")
+        }
+    }
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, service: IBinder) {
@@ -57,16 +70,18 @@ class MainService : Service() {
 
     override fun onBind(intent: Intent): IBinder {
         fcitxBound = true
+        reconnectAttempts = 0
         AppLog.i(TAG, "Bound by fcitx5-android")
-        OverlayRestarter.startIfEnabled(this)
+        bindOverlayIfEnabled()
         bindRemote("onBind")
         return messenger.binder
     }
 
     override fun onRebind(intent: Intent?) {
         fcitxBound = true
+        reconnectAttempts = 0
         AppLog.i(TAG, "Rebound by fcitx5-android")
-        OverlayRestarter.startIfEnabled(this)
+        bindOverlayIfEnabled()
         bindRemote("onRebind")
     }
 
@@ -74,6 +89,7 @@ class MainService : Service() {
         fcitxBound = false
         cancelReconnect()
         unbindRemote()
+        unbindOverlay()
         AppLog.i(TAG, "Unbound from fcitx5-android")
         return true
     }
@@ -82,7 +98,32 @@ class MainService : Service() {
         fcitxBound = false
         cancelReconnect()
         unbindRemote()
+        unbindOverlay()
         super.onDestroy()
+    }
+
+    private fun bindOverlayIfEnabled() {
+        if (overlayBound || !OverlayRestarter.isOverlayActiveConfig(this)) return
+        val ok = runCatching {
+            bindService(
+                Intent(this, QuickSendOverlayService::class.java),
+                overlayConnection,
+                Context.BIND_AUTO_CREATE
+            )
+        }.getOrDefault(false)
+        if (ok) {
+            overlayBound = true
+        } else {
+            runCatching { unbindService(overlayConnection) }
+            OverlayRestarter.startIfEnabled(this)
+        }
+    }
+
+    private fun unbindOverlay() {
+        if (overlayBound) {
+            runCatching { unbindService(overlayConnection) }
+            overlayBound = false
+        }
     }
 
     private fun bindRemote(source: String) {
@@ -99,6 +140,7 @@ class MainService : Service() {
             } else {
                 runCatching { unbindService(connection) }
                 AppLog.w(TAG, "bindService returned false ($source)")
+                if (fcitxBound) handleDeadBinding("bindService false")
             }
         } catch (e: SecurityException) {
             runCatching { unbindService(connection) }
@@ -116,8 +158,11 @@ class MainService : Service() {
 
     private fun handleDeadBinding(reason: String) {
         unbindRemote()
-        if (!fcitxBound || reconnectAttempts >= RECONNECT_DELAYS_MS.size) return
-        val delayMs = RECONNECT_DELAYS_MS[reconnectAttempts++]
+        if (!fcitxBound) return
+        // 上限 60s 持续退避重连，避免主程序长时间重启或更新后插件永久失联
+        val idx = reconnectAttempts.coerceAtMost(RECONNECT_DELAYS_MS.lastIndex)
+        val delayMs = RECONNECT_DELAYS_MS[idx]
+        reconnectAttempts++
         cancelReconnect()
         val task = Runnable {
             reconnectRunnable = null

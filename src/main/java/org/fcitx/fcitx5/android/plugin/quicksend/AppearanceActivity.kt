@@ -9,13 +9,18 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -53,6 +58,7 @@ import org.fcitx.fcitx5.android.plugin.quicksend.ui.theme.QuickSendTheme
 class AppearanceActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         setContent {
             QuickSendTheme {
                 AppearanceScreen(onBack = { finish() })
@@ -92,6 +98,7 @@ private fun AppearanceScreen(onBack: () -> Unit) {
     val displayText = buttonText.ifBlank { QuickSendPrefs.BUTTON_TEXT_DEFAULT }
 
     Scaffold(
+        contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
             QuickSendTopBar(
                 title = stringResource(R.string.btn_appearance),
@@ -103,6 +110,8 @@ private fun AppearanceScreen(onBack: () -> Unit) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .consumeWindowInsets(padding)
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp)
         ) {
@@ -271,7 +280,7 @@ private fun PresetsDialog(
             Text(stringResource(if (isLight) R.string.btn_preset_light_button else R.string.btn_preset_dark_button))
         },
         text = {
-            Column {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                 COLOR_PRESETS.chunked(5).forEach { rowItems ->
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),

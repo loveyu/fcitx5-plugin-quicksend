@@ -12,6 +12,7 @@ import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -23,9 +24,11 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -81,6 +84,7 @@ import org.fcitx.fcitx5.android.plugin.quicksend.voice.remote.RemoteAsrSettingsA
 class PluginActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         setContent {
             QuickSendTheme {
                 PluginScreen(onBack = { finish() })
@@ -113,8 +117,13 @@ private fun PluginScreen(onBack: () -> Unit) {
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                overlayEnabled = prefs.getBoolean(QuickSendPrefs.OVERLAY_ENABLED, false) &&
+                val active = prefs.getBoolean(QuickSendPrefs.OVERLAY_ENABLED, false) &&
                     Settings.canDrawOverlays(context)
+                overlayEnabled = active
+                if (active) {
+                    // 前台返回时顺带补拉悬浮窗服务，防止曾被系统查杀或授权返回后未自启
+                    OverlayRestarter.startIfEnabled(context)
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -141,6 +150,7 @@ private fun PluginScreen(onBack: () -> Unit) {
     }
 
     Scaffold(
+        contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
             QuickSendTopBar(
                 title = stringResource(R.string.entries_title),
@@ -237,7 +247,10 @@ private fun PluginScreen(onBack: () -> Unit) {
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 8.dp)
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                        top = 8.dp,
+                        bottom = 88.dp
+                    )
                 ) {
                     items(entries, key = { it.id }) { entry ->
                         EntryCard(

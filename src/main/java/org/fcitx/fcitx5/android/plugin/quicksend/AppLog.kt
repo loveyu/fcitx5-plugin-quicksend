@@ -41,7 +41,7 @@ object AppLog {
         SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
     }
 
-    private val urlUserInfoRegex = Regex("""(https?|wss?|socks5?)://[^/\s@]+@""", RegexOption.IGNORE_CASE)
+    private val urlUserInfoRegex = Regex("""(https?|wss?|socks[45]?)://[^/\s@]+@""", RegexOption.IGNORE_CASE)
     private val sensitiveQueryRegex = Regex(
         """([?&](?:token|access_token|secret|secretid|secretkey|apikey|api_key|appkey|signature|accesskeyid|accesskeysecret|key|password|pass)=)[^&\s"'}\]]+""",
         RegexOption.IGNORE_CASE
@@ -159,16 +159,17 @@ object AppLog {
     private fun log(level: String, tag: String, msg: String, t: Throwable?) {
         if (!debugEnabled && (level == "D" || level == "I")) return
         val safeMsg = redactSensitive(msg)
+        val safeTrace = t?.let { "\n" + redactSensitive(Log.getStackTraceString(it)) }.orEmpty()
+        val logcatPayload = if (safeTrace.isEmpty()) safeMsg else "$safeMsg$safeTrace"
         when (level) {
-            "D" -> Log.d(tag, safeMsg)
-            "I" -> Log.i(tag, safeMsg)
-            "W" -> if (t != null) Log.w(tag, safeMsg, t) else Log.w(tag, safeMsg)
-            "E" -> if (t != null) Log.e(tag, safeMsg, t) else Log.e(tag, safeMsg)
+            "D" -> Log.d(tag, logcatPayload)
+            "I" -> Log.i(tag, logcatPayload)
+            "W" -> Log.w(tag, logcatPayload)
+            "E" -> Log.e(tag, logcatPayload)
         }
         val f = file ?: return
         val line = try {
-            val trace = t?.let { "\n" + redactSensitive(Log.getStackTraceString(it)) }.orEmpty()
-            "${formatTimestamp()} $level/$tag: $safeMsg$trace\n"
+            "${formatTimestamp()} $level/$tag: $logcatPayload\n"
         } catch (_: Throwable) {
             return
         }

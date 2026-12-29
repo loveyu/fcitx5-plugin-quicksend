@@ -11,17 +11,23 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -29,7 +35,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -44,7 +52,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.fcitx.fcitx5.android.plugin.quicksend.BuildConfig
 import org.fcitx.fcitx5.android.plugin.quicksend.QuickSendPrefs
 import org.fcitx.fcitx5.android.plugin.quicksend.R
@@ -99,6 +112,7 @@ class VoiceSettingsActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
@@ -150,29 +164,54 @@ private fun VoiceSettingsScreen(onBack: () -> Unit) {
 
     val downloadState by VoiceModelManager.state.collectAsState()
     val nativeState by NativeLibManager.state.collectAsState()
-    val needsRestart = remember { mutableStateOf(NativeLibManager.needsRestart(context)) }
+    val scope = rememberCoroutineScope()
+    val needsRestart = remember { mutableStateOf(false) }
+    var confirmDeleteModel by remember { mutableStateOf(false) }
+    var confirmDeleteNative by remember { mutableStateOf(false) }
 
-    // 进入页面时刷新就绪态（下载/删除可能在设置页之外发生）
-    LaunchedEffect(Unit) {
-        VoiceModelManager.refresh(context, SherpaModelNames.fromPrefs(prefs))
-        NativeLibManager.refresh(context)
-        needsRestart.value = NativeLibManager.needsRestart(context)
+    fun refreshStatusAsync() {
+        val appCtx = context.applicationContext
+        val modelNames = SherpaModelNames.fromPrefs(prefs)
+        scope.launch {
+            val restart = withContext(Dispatchers.IO) {
+                VoiceModelManager.refresh(appCtx, modelNames)
+                NativeLibManager.refresh(appCtx)
+                NativeLibManager.needsRestart(appCtx)
+            }
+            needsRestart.value = restart
+        }
     }
-    // 下载完成/删除后重算「需重启」态
+
+    // 进入与恢复前台时均在 IO 线程刷新就绪态，避免主线程同步文件 stat
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshStatusAsync()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    // 下载完成/删除后在 IO 线程重算「需重启」态
     LaunchedEffect(nativeState) {
-        needsRestart.value = NativeLibManager.needsRestart(context)
+        val appCtx = context.applicationContext
+        needsRestart.value = withContext(Dispatchers.IO) { NativeLibManager.needsRestart(appCtx) }
     }
+
+    val proxyValid = ProxyConfig.isValidUriOrEmpty(proxyUri)
 
     fun baseUrl(): String = modelUrl.trim().ifBlank { VoiceModelManager.DEFAULT_BASE_URL }
     fun names(): SherpaModelNames = SherpaModelNames(
-        encoder = nameEncoder.trim().ifBlank { SherpaModelNames.DEFAULT_ENCODER },
-        decoder = nameDecoder.trim().ifBlank { SherpaModelNames.DEFAULT_DECODER },
-        joiner = nameJoiner.trim().ifBlank { SherpaModelNames.DEFAULT_JOINER },
-        tokens = nameTokens.trim().ifBlank { SherpaModelNames.DEFAULT_TOKENS }
+        encoder = SherpaModelNames.sanitizeFileName(nameEncoder, SherpaModelNames.DEFAULT_ENCODER),
+        decoder = SherpaModelNames.sanitizeFileName(nameDecoder, SherpaModelNames.DEFAULT_DECODER),
+        joiner = SherpaModelNames.sanitizeFileName(nameJoiner, SherpaModelNames.DEFAULT_JOINER),
+        tokens = SherpaModelNames.sanitizeFileName(nameTokens, SherpaModelNames.DEFAULT_TOKENS)
     )
     fun proxy(): ProxyConfig = ProxyConfig.fromUri(proxyUri.trim())
 
     Scaffold(
+        contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
             QuickSendTopBar(
                 title = stringResource(R.string.voice_settings_title),
@@ -184,6 +223,8 @@ private fun VoiceSettingsScreen(onBack: () -> Unit) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .consumeWindowInsets(padding)
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp)
         ) {
@@ -235,22 +276,32 @@ private fun VoiceSettingsScreen(onBack: () -> Unit) {
                 modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                val modelDownloading = downloadState is DownloadState.Downloading
                 Button(
-                    onClick = { VoiceModelManager.download(context, baseUrl(), names(), proxy()) },
-                    enabled = downloadState !is DownloadState.Downloading,
+                    onClick = {
+                        if (modelDownloading) {
+                            VoiceModelManager.cancel()
+                        } else if (!proxyValid) {
+                            Toast.makeText(context, R.string.voice_proxy_invalid, Toast.LENGTH_SHORT).show()
+                        } else {
+                            VoiceModelManager.download(context.applicationContext, baseUrl(), names(), proxy())
+                        }
+                    },
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(
                         stringResource(
-                            if (downloadState is DownloadState.Ready) R.string.voice_redownload
-                            else R.string.voice_download
+                            when {
+                                modelDownloading -> R.string.voice_cancel_download
+                                downloadState is DownloadState.Ready -> R.string.voice_redownload
+                                else -> R.string.voice_download
+                            }
                         )
                     )
                 }
                 OutlinedButton(
-                    onClick = {
-                        VoiceModelManager.delete(context, names())
-                    },
+                    onClick = { confirmDeleteModel = true },
+                    enabled = !modelDownloading,
                     modifier = Modifier.weight(1f)
                 ) { Text(stringResource(R.string.voice_delete_model)) }
             }
@@ -281,6 +332,7 @@ private fun VoiceSettingsScreen(onBack: () -> Unit) {
                     nameTokens = SherpaModelNames.DEFAULT_TOKENS
                     params.clear()
                     loadParams(prefs, paramSpecs, params)
+                    refreshStatusAsync()
                     Toast.makeText(context, "已恢复默认配置", Toast.LENGTH_SHORT).show()
                 },
                 modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
@@ -331,29 +383,36 @@ private fun VoiceSettingsScreen(onBack: () -> Unit) {
                 modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                val nativeDownloading = nativeState is DownloadState.Downloading
                 Button(
                     onClick = {
-                        NativeLibManager.download(
-                            context,
-                            NativeLibManager.effectiveUrl(nativeUrl),
-                            proxy()
-                        )
+                        if (nativeDownloading) {
+                            NativeLibManager.cancel()
+                        } else if (!proxyValid) {
+                            Toast.makeText(context, R.string.voice_proxy_invalid, Toast.LENGTH_SHORT).show()
+                        } else {
+                            NativeLibManager.download(
+                                context.applicationContext,
+                                NativeLibManager.effectiveUrl(nativeUrl),
+                                proxy()
+                            )
+                        }
                     },
-                    enabled = nativeState !is DownloadState.Downloading,
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(
                         stringResource(
-                            if (nativeState is DownloadState.Ready) R.string.voice_native_redownload
-                            else R.string.voice_native_download
+                            when {
+                                nativeDownloading -> R.string.voice_cancel_download
+                                nativeState is DownloadState.Ready -> R.string.voice_native_redownload
+                                else -> R.string.voice_native_download
+                            }
                         )
                     )
                 }
                 OutlinedButton(
-                    onClick = {
-                        NativeLibManager.delete(context)
-                        needsRestart.value = NativeLibManager.needsRestart(context)
-                    },
+                    onClick = { confirmDeleteNative = true },
+                    enabled = !nativeDownloading,
                     modifier = Modifier.weight(1f)
                 ) { Text(stringResource(R.string.voice_native_delete)) }
             }
@@ -398,9 +457,15 @@ private fun VoiceSettingsScreen(onBack: () -> Unit) {
                 value = proxyUri,
                 onValueChange = { v ->
                     proxyUri = v
-                    prefs.edit().putString(QuickSendPrefs.VOICE_PROXY_URI, v.trim()).apply()
+                    if (ProxyConfig.isValidUriOrEmpty(v)) {
+                        prefs.edit().putString(QuickSendPrefs.VOICE_PROXY_URI, v.trim()).apply()
+                    }
                 },
                 label = { Text(stringResource(R.string.voice_proxy_uri)) },
+                isError = !proxyValid,
+                supportingText = if (!proxyValid) {
+                    { Text(stringResource(R.string.voice_proxy_invalid)) }
+                } else null,
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -465,6 +530,42 @@ private fun VoiceSettingsScreen(onBack: () -> Unit) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
+    }
+
+    if (confirmDeleteModel) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteModel = false },
+            text = { Text(stringResource(R.string.voice_delete_model_confirm)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDeleteModel = false
+                    VoiceModelManager.delete(context.applicationContext, names())
+                }) { Text(stringResource(R.string.confirm)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteModel = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        )
+    }
+
+    if (confirmDeleteNative) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteNative = false },
+            text = { Text(stringResource(R.string.voice_delete_native_confirm)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDeleteNative = false
+                    NativeLibManager.delete(context.applicationContext)
+                }) { Text(stringResource(R.string.confirm)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteNative = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        )
     }
 }
 

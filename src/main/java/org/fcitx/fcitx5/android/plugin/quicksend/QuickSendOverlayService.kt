@@ -1,6 +1,7 @@
 package org.fcitx.fcitx5.android.plugin.quicksend
 
 import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -12,10 +13,12 @@ import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.os.Binder
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -78,13 +81,15 @@ class QuickSendOverlayService : android.app.Service() {
     private var dragStartRawY = 0f
     private var dragStartLayoutX = 0
     private var dragStartLayoutY = 0
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
     private var isDragging = false
     private var snapAnimator: ValueAnimator? = null
+    private val localBinder = Binder()
 
     private var remoteService: IQuickSendService? = null
-    private var registered = false
+    @Volatile private var registered = false
     private var isBound = false
-    private var destroyed = false
+    @Volatile private var destroyed = false
     private var reconnectAttempts = 0
     private var reconnectRunnable: Runnable? = null
 
@@ -104,25 +109,25 @@ class QuickSendOverlayService : android.app.Service() {
     private val prefsChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         when {
             key in colorKeys -> {
-                buttonView?.let { btn ->
-                    mainHandler.post {
-                        applyButtonColors(btn as TextView)
-                    }
+                mainHandler.post {
+                    if (destroyed) return@post
+                    (buttonView as? TextView)?.let { applyButtonColors(it) }
                 }
             }
             key == QuickSendPrefs.BUTTON_TEXT -> {
-                buttonView?.let { btn ->
-                    mainHandler.post {
-                        (btn as? TextView)?.text = prefs.getString(
-                            QuickSendPrefs.BUTTON_TEXT,
-                            QuickSendPrefs.BUTTON_TEXT_DEFAULT
-                        )
-                        btn.post { repositionButton(btn) }
-                    }
+                mainHandler.post {
+                    if (destroyed) return@post
+                    val btn = buttonView as? TextView ?: return@post
+                    btn.text = prefs.getString(
+                        QuickSendPrefs.BUTTON_TEXT,
+                        QuickSendPrefs.BUTTON_TEXT_DEFAULT
+                    )
+                    btn.post { if (!destroyed) repositionButton(btn) }
                 }
             }
-            key in positionKeys && !isDragging -> {
+            key in positionKeys -> {
                 mainHandler.post {
+                    if (destroyed || isDragging) return@post
                     val newSnapRight = prefs.getBoolean(QuickSendPrefs.OVERLAY_SNAP_RIGHT, OverlayPosition.DEFAULT_SNAP_RIGHT)
                     val newYRatio = prefs.getFloat(QuickSendPrefs.OVERLAY_Y_RATIO, OverlayPosition.DEFAULT_Y_RATIO)
                     if (positionLoaded && newSnapRight == snapRight && newYRatio == yRatio) return@post
@@ -183,7 +188,15 @@ class QuickSendOverlayService : android.app.Service() {
             remoteService = s
             scope.launch(Dispatchers.IO) {
                 val ok = runCatching { s.registerInputWindowStateListener(listener) }.isSuccess
-                if (ok) registered = true
+                mainHandler.post {
+                    if (destroyed || remoteService !== s) return@post
+                    if (ok) {
+                        registered = true
+                    } else {
+                        AppLog.w(TAG, "registerInputWindowStateListener failed, reconnecting")
+                        handleDeadBinding()
+                    }
+                }
             }
         }
 
@@ -207,7 +220,12 @@ class QuickSendOverlayService : android.app.Service() {
         }
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    override fun onBind(intent: Intent?): IBinder {
+        if (!isBound && !destroyed) {
+            bindRemote()
+        }
+        return localBinder
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -220,6 +238,10 @@ class QuickSendOverlayService : android.app.Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_HIDE) {
             stopSelf()
+            return START_NOT_STICKY
+        }
+        if (intent == null && !OverlayRestarter.isOverlayActiveConfig(this)) {
+            stopSelf(startId)
             return START_NOT_STICKY
         }
         if (!isBound && !destroyed) {
@@ -242,6 +264,7 @@ class QuickSendOverlayService : android.app.Service() {
 
     override fun onDestroy() {
         destroyed = true
+        mainHandler.removeCallbacksAndMessages(null)
         cancelReconnect()
         cancelSnapAnimation()
         removeAll()
@@ -249,7 +272,10 @@ class QuickSendOverlayService : android.app.Service() {
         val serviceToUnregister = if (registered) remoteService else null
         registered = false
         if (serviceToUnregister != null) {
-            runCatching { serviceToUnregister.unregisterInputWindowStateListener(listener) }
+            // 避免主线程阻塞在可能卡顿的跨进程 Binder 上
+            Thread({
+                runCatching { serviceToUnregister.unregisterInputWindowStateListener(listener) }
+            }, "qs-overlay-unreg").apply { isDaemon = true; start() }
         }
         unbindRemote()
         scope.cancel()
@@ -270,6 +296,7 @@ class QuickSendOverlayService : android.app.Service() {
             } else {
                 runCatching { unbindService(connection) }
                 AppLog.w(TAG, "bindService returned false")
+                handleDeadBinding()
             }
         } catch (e: SecurityException) {
             runCatching { unbindService(connection) }
@@ -292,8 +319,10 @@ class QuickSendOverlayService : android.app.Service() {
             hideList()
             hideButton()
         }
-        if (destroyed || reconnectAttempts >= RECONNECT_DELAYS_MS.size) return
-        val delayMs = RECONNECT_DELAYS_MS[reconnectAttempts++]
+        if (destroyed) return
+        val idx = reconnectAttempts.coerceAtMost(RECONNECT_DELAYS_MS.lastIndex)
+        val delayMs = RECONNECT_DELAYS_MS[idx]
+        reconnectAttempts++
         cancelReconnect()
         val task = Runnable {
             reconnectRunnable = null
@@ -314,7 +343,7 @@ class QuickSendOverlayService : android.app.Service() {
     }
 
     private fun showButton() {
-        if (buttonView != null) return
+        if (destroyed || buttonView != null) return
         val wm = windowManager ?: return
         if (!positionLoaded) loadPosition()
 
@@ -322,9 +351,11 @@ class QuickSendOverlayService : android.app.Service() {
             text = prefs.getString(QuickSendPrefs.BUTTON_TEXT, QuickSendPrefs.BUTTON_TEXT_DEFAULT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             minWidth = dp(48)
             minHeight = dp(48)
-            val p = dp(12)
+            val p = dp(10)
             setPadding(p, p, p, p)
         }
         applyButtonColors(btn)
@@ -332,20 +363,19 @@ class QuickSendOverlayService : android.app.Service() {
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         )
-        val btnW = btn.measuredWidth.coerceAtLeast(dp(48))
-        val btnH = btn.measuredHeight.coerceAtLeast(dp(48))
+        val diameter = maxOf(btn.measuredWidth, btn.measuredHeight, dp(48))
         val (initX, initY) = OverlayPosition.resolvePosition(
             bounds = getSafeBounds(),
-            btnW = btnW,
-            btnH = btnH,
+            btnW = diameter,
+            btnH = diameter,
             marginPx = dp(EDGE_MARGIN_DP),
             snapRight = snapRight,
             yRatio = yRatio
         )
 
         val lp = createOverlayLayoutParams(
-            width = WindowManager.LayoutParams.WRAP_CONTENT,
-            height = WindowManager.LayoutParams.WRAP_CONTENT,
+            width = diameter,
+            height = diameter,
             x = initX,
             y = initY
         )
@@ -366,6 +396,7 @@ class QuickSendOverlayService : android.app.Service() {
     private fun hideButton() {
         cancelSnapAnimation()
         isDragging = false
+        activePointerId = MotionEvent.INVALID_POINTER_ID
         buttonView?.let { runCatching { windowManager?.removeView(it) } }
         buttonView = null
         collectJob?.cancel()
@@ -385,15 +416,25 @@ class QuickSendOverlayService : android.app.Service() {
             .apply()
     }
 
-    private fun createOverlayLayoutParams(width: Int, height: Int, x: Int, y: Int): WindowManager.LayoutParams =
+    @SuppressLint("RtlHardcoded")
+    private fun createOverlayLayoutParams(
+        width: Int,
+        height: Int,
+        x: Int,
+        y: Int,
+        extraFlags: Int = 0
+    ): WindowManager.LayoutParams =
         WindowManager.LayoutParams(
             width,
             height,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                extraFlags,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.START or Gravity.TOP
+            // 必须使用物理 Gravity.LEFT（而非受 RTL 反转的 Gravity.START），与 rawX / WindowMetrics 物理坐标一致
+            gravity = Gravity.LEFT or Gravity.TOP
             this.x = x
             this.y = y
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -433,21 +474,27 @@ class QuickSendOverlayService : android.app.Service() {
         )
     }
 
+    @SuppressLint("RtlHardcoded")
     private fun repositionButton(btn: View) {
         if (!btn.isAttachedToWindow) return
         cancelSnapAnimation()
         val lp = btn.layoutParams as WindowManager.LayoutParams
-        val btnW = btn.width.takeIf { it > 0 } ?: dp(48)
-        val btnH = btn.height.takeIf { it > 0 } ?: dp(48)
+        btn.measure(
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val diameter = maxOf(btn.measuredWidth, btn.measuredHeight, dp(48))
         val (x, y) = OverlayPosition.resolvePosition(
             bounds = getSafeBounds(),
-            btnW = btnW,
-            btnH = btnH,
+            btnW = diameter,
+            btnH = diameter,
             marginPx = dp(EDGE_MARGIN_DP),
             snapRight = snapRight,
             yRatio = yRatio
         )
-        lp.gravity = Gravity.START or Gravity.TOP
+        lp.width = diameter
+        lp.height = diameter
+        lp.gravity = Gravity.LEFT or Gravity.TOP
         lp.x = x
         lp.y = y
         safeUpdateViewLayout(btn, lp)
@@ -458,6 +505,7 @@ class QuickSendOverlayService : android.app.Service() {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 cancelSnapAnimation()
+                activePointerId = event.getPointerId(0)
                 dragStartRawX = event.rawX
                 dragStartRawY = event.rawY
                 dragStartLayoutX = lp.x
@@ -466,6 +514,9 @@ class QuickSendOverlayService : android.app.Service() {
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
+                if (activePointerId == MotionEvent.INVALID_POINTER_ID ||
+                    event.findPointerIndex(activePointerId) < 0
+                ) return true
                 val dx = event.rawX - dragStartRawX
                 val dy = event.rawY - dragStartRawY
                 if (!isDragging) {
@@ -491,7 +542,16 @@ class QuickSendOverlayService : android.app.Service() {
                 safeUpdateViewLayout(view, lp)
                 return true
             }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val pointerId = event.getPointerId(event.actionIndex)
+                if (pointerId == activePointerId) {
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                    if (isDragging) finishDragAndSnap(view)
+                }
+                return true
+            }
             MotionEvent.ACTION_UP -> {
+                activePointerId = MotionEvent.INVALID_POINTER_ID
                 if (isDragging) {
                     finishDragAndSnap(view)
                 } else {
@@ -500,6 +560,7 @@ class QuickSendOverlayService : android.app.Service() {
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
+                activePointerId = MotionEvent.INVALID_POINTER_ID
                 if (isDragging) {
                     finishDragAndSnap(view)
                 }
@@ -557,14 +618,27 @@ class QuickSendOverlayService : android.app.Service() {
     }
 
     private fun showList() {
-        if (listPopup != null) return
+        if (destroyed || listPopup != null) return
         val wm = windowManager ?: return
         val items = QuickSendManager.items.value
         if (items.isEmpty()) {
             Toast.makeText(this, R.string.empty_list, Toast.LENGTH_SHORT).show()
             return
         }
-        val lv = ListView(this).apply {
+        val safe = getSafeBounds()
+        val margin = dp(EDGE_MARGIN_DP)
+        val availW = (safe.right - safe.left - margin * 2).coerceAtLeast(dp(160))
+        val availH = (safe.bottom - safe.top - margin * 2).coerceAtLeast(dp(120))
+        val popupW = minOf(dp(280), availW)
+        val maxPopupH = minOf(dp(420), availH)
+        val maxListH = (maxPopupH - dp(56)).coerceAtLeast(dp(72))
+
+        val lv = object : ListView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val capped = MeasureSpec.makeMeasureSpec(maxListH, MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, capped)
+            }
+        }.apply {
             divider = ColorDrawable(resolveColor(R.color.qs_overlay_divider))
             dividerHeight = dp(1)
             setPadding(dp(6), dp(4), dp(6), dp(8))
@@ -645,11 +719,19 @@ class QuickSendOverlayService : android.app.Service() {
             )
             addView(
                 lv,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0).apply { weight = 1f }
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
             )
+            // 点击列表外部空白区自动收起浮窗
+            setOnTouchListener { _, event ->
+                if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                    hideList()
+                    true
+                } else {
+                    false
+                }
+            }
         }
 
-        val safe = getSafeBounds()
         val btnLp = buttonView?.layoutParams as? WindowManager.LayoutParams
         val btnW = buttonView?.width?.takeIf { it > 0 } ?: dp(48)
         val btnH = buttonView?.height?.takeIf { it > 0 } ?: dp(48)
@@ -658,11 +740,7 @@ class QuickSendOverlayService : android.app.Service() {
         val btnCenterX = btnX + btnW / 2
         val btnCenterY = btnY + btnH / 2
 
-        val margin = dp(EDGE_MARGIN_DP)
-        val availW = (safe.right - safe.left - margin * 2).coerceAtLeast(dp(160))
-        val availH = (safe.bottom - safe.top - margin * 2).coerceAtLeast(dp(120))
-        val popupW = minOf(dp(280), availW)
-        val popupH = minOf(dp(420), availH)
+        val estimatedPopupH = minOf(maxPopupH, dp(56) + items.size * dp(44) + dp(12))
         val isLeftSide = btnCenterX < (safe.left + safe.right) / 2
 
         val minPopupX = safe.left + margin
@@ -673,14 +751,15 @@ class QuickSendOverlayService : android.app.Service() {
             (btnX - margin - popupW).coerceIn(minPopupX, maxPopupX)
         }
         val minPopupY = safe.top + margin
-        val maxPopupY = (safe.bottom - margin - popupH).coerceAtLeast(minPopupY)
-        val py = (btnCenterY - popupH / 2).coerceIn(minPopupY, maxPopupY)
+        val maxPopupY = (safe.bottom - margin - estimatedPopupH).coerceAtLeast(minPopupY)
+        val py = (btnCenterY - estimatedPopupH / 2).coerceIn(minPopupY, maxPopupY)
 
         val popupLp = createOverlayLayoutParams(
             width = popupW,
-            height = popupH,
+            height = WindowManager.LayoutParams.WRAP_CONTENT,
             x = px,
-            y = py
+            y = py,
+            extraFlags = WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
         )
         val added = runCatching { wm.addView(container, popupLp) }
             .onFailure { AppLog.w(TAG, "addView(listPopup) failed: ${it.message}") }
@@ -727,7 +806,7 @@ class QuickSendOverlayService : android.app.Service() {
         private const val DRAG_SLOP_DP = 10
         private const val EDGE_MARGIN_DP = 6
         private const val SNAP_ANIM_DURATION_MS = 180L
-        private val RECONNECT_DELAYS_MS = longArrayOf(2_000L, 5_000L, 15_000L)
+        private val RECONNECT_DELAYS_MS = longArrayOf(2_000L, 5_000L, 15_000L, 30_000L, 60_000L)
         const val ACTION_HIDE = "org.fcitx.fcitx5.android.plugin.quicksend.HIDE"
     }
 }

@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -185,6 +186,10 @@ abstract class BaseWsStreamingRecognizer(
         if (!wsListening.isCompleted) wsListening.complete(true)
     }
 
+    /** 当前会话是否已终结（已发 Final / Error 或已取消），供子类 onServerClose 防重。 */
+    protected val isSessionEnded: Boolean
+        get() = finalResult.isCompleted || finalEmitted.get()
+
     /** 子类收到最终结果或本地触发结束时调用，保证整次会话至多下发一次 Final。 */
     protected fun markFinal(event: RecognitionEvent) {
         running = false
@@ -225,6 +230,8 @@ abstract class BaseWsStreamingRecognizer(
      */
     protected fun failSession(throwable: Throwable, kind: ErrorKind) {
         running = false
+        // 会话已失败终止，锁死 finalEmitted 防止后续 onClosed/onServerClose 误发 Final 冲掉错误提示
+        finalEmitted.set(true)
         val ex = (throwable as? RemoteAsrException)
             ?: RemoteAsrException("remote ASR ${kind.name.lowercase()}: ${throwable.message}", kind, throwable)
         if (!wsReady.isCompleted) wsReady.completeExceptionally(ex)
@@ -306,13 +313,15 @@ abstract class BaseWsStreamingRecognizer(
                 }
                 if (ar.recordingState != AudioRecord.RECORDSTATE_RECORDING) ar.startRecording()
                 val n = ar.read(buf, 0, chunkSamples)
+                if (!running || finalResult.isCompleted) break
                 if (n < 0) throw IllegalStateException("AudioRecord.read failed: $n")
                 if (n == 0) continue
                 val pcmBytes = shortArrayToBytes(buf, n)
                 val sent = webSocket.send(pcmBytes.toByteString())
                 if (!sent) {
+                    if (!running || finalResult.isCompleted) break
                     VoiceLog.w(tag, "ws send failed, stopping")
-                    eventChannel.trySend(RecognitionEvent.Error(RuntimeException("WebSocket send queue full")))
+                    failSession(RuntimeException("WebSocket send queue full"), ErrorKind.Generic)
                     break
                 }
             }
@@ -320,8 +329,10 @@ abstract class BaseWsStreamingRecognizer(
         } catch (_: InterruptedException) {
             // 释放/关闭主动中断暂停等待，正常退出
         } catch (e: Throwable) {
-            VoiceLog.e(tag, "recording loop error", e)
-            eventChannel.trySend(RecognitionEvent.Error(e))
+            if (running && !finalResult.isCompleted) {
+                VoiceLog.e(tag, "recording loop error", e)
+                failSession(e, ErrorKind.Generic)
+            }
         } finally {
             runCatching { record?.release() }
             record = null
@@ -343,13 +354,15 @@ abstract class BaseWsStreamingRecognizer(
 
         val w = ws
         ws = null
-        val finalText = lastPartialText
-        lastPartialText = ""
         if (w != null) {
             runCatching { sendFinish(w) }
+            // 给服务端短窗口返回尾句与最终标点（超时或已终结直接回退 lastPartialText）
+            withTimeoutOrNull(FINISH_TIMEOUT_MS) { finalResult.await() }
             runCatching { w.close(1000, "done") }
         }
-        // 无论是否已收到部分文本，都必须经 markFinal 发出一次 Final，避免空文本时 UI 永久卡在提交中
+        val finalText = lastPartialText
+        lastPartialText = ""
+        // 若服务端未在超时内下发 Final，则兜底经 markFinal 发出一次 Final（finalEmitted 保证不重复）
         markFinal(RecognitionEvent.Final(finalText))
         started = false
     }
@@ -357,6 +370,7 @@ abstract class BaseWsStreamingRecognizer(
     override suspend fun cancel() {
         VoiceLog.i(tag, "cancel")
         running = false
+        finalEmitted.set(true)
         nativeThread?.interrupt()
         awaitNativeThread()
         nativeThread = null
@@ -391,6 +405,7 @@ abstract class BaseWsStreamingRecognizer(
     override fun releaseNow() {
         VoiceLog.i(tag, "releaseNow")
         running = false
+        finalEmitted.set(true)
         // releaseNow 可能在主线程调用，禁止 join 阻塞 UI；置标志 + 中断让录音线程自行回收 AudioRecord
         nativeThread?.interrupt()
         nativeThread = null
@@ -427,5 +442,6 @@ abstract class BaseWsStreamingRecognizer(
 
     private companion object {
         private const val HANDSHAKE_TIMEOUT_MS = 10_000L
+        private const val FINISH_TIMEOUT_MS = 2_500L
     }
 }
