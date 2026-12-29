@@ -15,13 +15,15 @@ object QuickSendPrefs {
     const val BUTTON_TEXT = "button_text"
     const val BUTTON_TEXT_DEFAULT = "发"
 
-    /** 悬浮按钮拖拽后的位置：gravity（Gravity.START/END + TOP/BOTTOM） */
+    /** 悬浮按钮贴靠边：true=右侧，false=左侧 */
+    const val OVERLAY_SNAP_RIGHT = "overlay_snap_right"
+
+    /** 悬浮按钮在安全区内的纵向比例（0f..1f） */
+    const val OVERLAY_Y_RATIO = "overlay_y_ratio"
+
+    // 旧版像素/四象限坐标键（保留常量仅用于重置清理）
     const val OVERLAY_GRAVITY = "overlay_gravity"
-
-    /** 悬浮按钮 x 偏移（px，相对水平锚点边） */
     const val OVERLAY_X = "overlay_x"
-
-    /** 悬浮按钮 y 偏移（px，相对垂直锚点边） */
     const val OVERLAY_Y = "overlay_y"
 
     /** 悬浮按钮背景色 (ARGB)，日间模式 */

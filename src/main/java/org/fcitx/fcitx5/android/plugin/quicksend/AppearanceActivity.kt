@@ -165,6 +165,8 @@ private fun AppearanceScreen(onBack: () -> Unit) {
             OutlinedButton(
                 onClick = {
                     prefs.edit()
+                        .remove(QuickSendPrefs.OVERLAY_SNAP_RIGHT)
+                        .remove(QuickSendPrefs.OVERLAY_Y_RATIO)
                         .remove(QuickSendPrefs.OVERLAY_GRAVITY)
                         .remove(QuickSendPrefs.OVERLAY_X)
                         .remove(QuickSendPrefs.OVERLAY_Y)

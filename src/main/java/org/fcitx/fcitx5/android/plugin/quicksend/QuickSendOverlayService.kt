@@ -1,5 +1,6 @@
 package org.fcitx.fcitx5.android.plugin.quicksend
 
+import android.animation.ValueAnimator
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -17,11 +18,14 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.widget.ArrayAdapter
 import android.widget.ImageButton
 import android.widget.LinearLayout
@@ -66,36 +70,16 @@ class QuickSendOverlayService : android.app.Service() {
     private var adapter: ArrayAdapter<QuickSendEntry>? = null
     private var collectJob: Job? = null
 
-    private var buttonGravity = Gravity.END or Gravity.BOTTOM
-    private var buttonX = -1
-    private var buttonY = -1
+    private var snapRight = OverlayPosition.DEFAULT_SNAP_RIGHT
+    private var yRatio = OverlayPosition.DEFAULT_Y_RATIO
     private var positionLoaded = false
 
     private var dragStartRawX = 0f
     private var dragStartRawY = 0f
     private var dragStartLayoutX = 0
     private var dragStartLayoutY = 0
-    private var isDragMode = false
-
-    private val dragEnterRunnable = Runnable {
-        val btn = buttonView ?: return@Runnable
-        isDragMode = true
-        val location = IntArray(2)
-        btn.getLocationOnScreen(location)
-        val lp = btn.layoutParams as WindowManager.LayoutParams
-        lp.gravity = Gravity.START or Gravity.TOP
-        lp.x = location[0]
-        lp.y = location[1]
-        windowManager?.updateViewLayout(btn, lp)
-        dragStartLayoutX = location[0]
-        dragStartLayoutY = location[1]
-        applyDragBorder(btn as TextView)
-    }
-
-    private val dragExitRunnable = Runnable {
-        isDragMode = false
-        (buttonView as? TextView)?.let { removeDragBorder(it) }
-    }
+    private var isDragging = false
+    private var snapAnimator: ValueAnimator? = null
 
     private var remoteService: IQuickSendService? = null
     private var registered = false
@@ -113,9 +97,8 @@ class QuickSendOverlayService : android.app.Service() {
         QuickSendPrefs.OVERLAY_TEXT_COLOR_NIGHT
     )
     private val positionKeys = setOf(
-        QuickSendPrefs.OVERLAY_X,
-        QuickSendPrefs.OVERLAY_Y,
-        QuickSendPrefs.OVERLAY_GRAVITY
+        QuickSendPrefs.OVERLAY_SNAP_RIGHT,
+        QuickSendPrefs.OVERLAY_Y_RATIO
     )
 
     private val prefsChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -124,7 +107,6 @@ class QuickSendOverlayService : android.app.Service() {
                 buttonView?.let { btn ->
                     mainHandler.post {
                         applyButtonColors(btn as TextView)
-                        if (isDragMode) applyDragBorder(btn as TextView)
                     }
                 }
             }
@@ -135,20 +117,19 @@ class QuickSendOverlayService : android.app.Service() {
                             QuickSendPrefs.BUTTON_TEXT,
                             QuickSendPrefs.BUTTON_TEXT_DEFAULT
                         )
+                        btn.post { repositionButton(btn) }
                     }
                 }
             }
-            key in positionKeys && !isDragMode -> {
+            key in positionKeys && !isDragging -> {
                 mainHandler.post {
-                    positionLoaded = false
-                    val btn = buttonView ?: return@post
-                    if (!btn.isAttachedToWindow) return@post
-                    loadPosition()
-                    val lp = btn.layoutParams as WindowManager.LayoutParams
-                    lp.gravity = buttonGravity
-                    lp.x = buttonX
-                    lp.y = buttonY
-                    safeUpdateViewLayout(btn, lp)
+                    val newSnapRight = prefs.getBoolean(QuickSendPrefs.OVERLAY_SNAP_RIGHT, OverlayPosition.DEFAULT_SNAP_RIGHT)
+                    val newYRatio = prefs.getFloat(QuickSendPrefs.OVERLAY_Y_RATIO, OverlayPosition.DEFAULT_Y_RATIO)
+                    if (positionLoaded && newSnapRight == snapRight && newYRatio == yRatio) return@post
+                    snapRight = newSnapRight
+                    yRatio = newYRatio.coerceIn(0f, 1f)
+                    positionLoaded = true
+                    buttonView?.let { repositionButton(it) }
                 }
             }
         }
@@ -166,35 +147,18 @@ class QuickSendOverlayService : android.app.Service() {
         return bg to text
     }
 
-    private fun applyButtonColors(btn: TextView) {
+    private fun applyButtonColors(btn: TextView, dragging: Boolean = isDragging) {
         val (bg, text) = resolveButtonColors()
         btn.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(bg)
             val size = dp(48)
             setSize(size, size)
+            if (dragging) {
+                setStroke(dp(2), Color.argb(200, 255, 255, 255))
+            }
         }
         btn.setTextColor(text)
-    }
-
-    private fun applyDragBorder(btn: TextView) {
-        val (bg, _) = resolveButtonColors()
-        val borderColor = if (isNightMode()) {
-            Color.argb(255, 255, 80, 80)
-        } else {
-            Color.RED
-        }
-        btn.background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(bg)
-            val size = dp(48)
-            setSize(size, size)
-            setStroke(dp(3), borderColor)
-        }
-    }
-
-    private fun removeDragBorder(btn: TextView) {
-        applyButtonColors(btn)
     }
 
     /** 由主项目回调（binder 线程），转发到主线程操作窗口视图。 */
@@ -271,14 +235,7 @@ class QuickSendOverlayService : android.app.Service() {
         buttonView?.let { btn ->
             if (btn.isAttachedToWindow) {
                 applyButtonColors(btn as TextView)
-                if (isDragMode) applyDragBorder(btn)
-                positionLoaded = false
-                loadPosition()
-                val lp = btn.layoutParams as WindowManager.LayoutParams
-                lp.gravity = buttonGravity
-                lp.x = buttonX
-                lp.y = buttonY
-                safeUpdateViewLayout(btn, lp)
+                repositionButton(btn)
             }
         }
     }
@@ -286,8 +243,7 @@ class QuickSendOverlayService : android.app.Service() {
     override fun onDestroy() {
         destroyed = true
         cancelReconnect()
-        mainHandler.removeCallbacks(dragEnterRunnable)
-        mainHandler.removeCallbacks(dragExitRunnable)
+        cancelSnapAnimation()
         removeAll()
         runCatching { prefs.unregisterOnSharedPreferenceChangeListener(prefsChangeListener) }
         val serviceToUnregister = if (registered) remoteService else null
@@ -366,37 +322,39 @@ class QuickSendOverlayService : android.app.Service() {
             text = prefs.getString(QuickSendPrefs.BUTTON_TEXT, QuickSendPrefs.BUTTON_TEXT_DEFAULT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             gravity = Gravity.CENTER
-            val p = dp(14)
+            minWidth = dp(48)
+            minHeight = dp(48)
+            val p = dp(12)
             setPadding(p, p, p, p)
         }
-        val (bgColor, textColor) = resolveButtonColors()
-        btn.background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(bgColor)
-            setSize(dp(48), dp(48))
-        }
-        btn.setTextColor(textColor)
-        val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = buttonGravity
-            x = buttonX
-            y = buttonY
-        }
+        applyButtonColors(btn)
+        btn.measure(
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val btnW = btn.measuredWidth.coerceAtLeast(dp(48))
+        val btnH = btn.measuredHeight.coerceAtLeast(dp(48))
+        val (initX, initY) = OverlayPosition.resolvePosition(
+            bounds = getSafeBounds(),
+            btnW = btnW,
+            btnH = btnH,
+            marginPx = dp(EDGE_MARGIN_DP),
+            snapRight = snapRight,
+            yRatio = yRatio
+        )
+
+        val lp = createOverlayLayoutParams(
+            width = WindowManager.LayoutParams.WRAP_CONTENT,
+            height = WindowManager.LayoutParams.WRAP_CONTENT,
+            x = initX,
+            y = initY
+        )
         btn.setOnTouchListener { view, event -> onButtonTouch(view, event) }
         val added = runCatching { wm.addView(btn, lp) }
             .onFailure { AppLog.w(TAG, "addView(button) failed: ${it.message}") }
             .isSuccess
         if (!added) return
         buttonView = btn
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            btn.post { adjustForKeyboard(btn) }
-        }
 
         collectJob = scope.launch {
             QuickSendManager.items.collect { list ->
@@ -406,6 +364,8 @@ class QuickSendOverlayService : android.app.Service() {
     }
 
     private fun hideButton() {
+        cancelSnapAnimation()
+        isDragging = false
         buttonView?.let { runCatching { windowManager?.removeView(it) } }
         buttonView = null
         collectJob?.cancel()
@@ -414,75 +374,134 @@ class QuickSendOverlayService : android.app.Service() {
 
     private fun loadPosition() {
         positionLoaded = true
-        val prefs = getSharedPreferences(QuickSendPrefs.FILE, MODE_PRIVATE)
-        buttonGravity = prefs.getInt(QuickSendPrefs.OVERLAY_GRAVITY, Gravity.END or Gravity.BOTTOM)
-        buttonX = prefs.getInt(QuickSendPrefs.OVERLAY_X, dp(6))
-        buttonY = prefs.getInt(QuickSendPrefs.OVERLAY_Y, dp(40))
-
-        val metrics = resources.displayMetrics
-        val maxOffset = metrics.run { maxOf(widthPixels, heightPixels) }
-        if (buttonX < -dp(200) || buttonX > maxOffset) {
-            buttonX = dp(6)
-            buttonGravity = (buttonGravity and Gravity.VERTICAL_GRAVITY_MASK) or Gravity.END
-        }
-        if (buttonY < -dp(200) || buttonY > maxOffset) {
-            buttonY = dp(40)
-            buttonGravity = (buttonGravity and Gravity.HORIZONTAL_GRAVITY_MASK) or Gravity.BOTTOM
-        }
+        snapRight = prefs.getBoolean(QuickSendPrefs.OVERLAY_SNAP_RIGHT, OverlayPosition.DEFAULT_SNAP_RIGHT)
+        yRatio = prefs.getFloat(QuickSendPrefs.OVERLAY_Y_RATIO, OverlayPosition.DEFAULT_Y_RATIO).coerceIn(0f, 1f)
     }
 
     private fun savePosition() {
-        getSharedPreferences(QuickSendPrefs.FILE, MODE_PRIVATE).edit()
-            .putInt(QuickSendPrefs.OVERLAY_GRAVITY, buttonGravity)
-            .putInt(QuickSendPrefs.OVERLAY_X, buttonX)
-            .putInt(QuickSendPrefs.OVERLAY_Y, buttonY)
+        prefs.edit()
+            .putBoolean(QuickSendPrefs.OVERLAY_SNAP_RIGHT, snapRight)
+            .putFloat(QuickSendPrefs.OVERLAY_Y_RATIO, yRatio)
             .apply()
     }
 
+    private fun createOverlayLayoutParams(width: Int, height: Int, x: Int, y: Int): WindowManager.LayoutParams =
+        WindowManager.LayoutParams(
+            width,
+            height,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.START or Gravity.TOP
+            this.x = x
+            this.y = y
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                // 统一使用屏幕物理坐标系（与 WindowMetrics.bounds / rawX / rawY 完全一致），
+                // 避免系统自动叠加状态栏偏移造成拖动瞬移；安全区边界由 getSafeBounds() 精确约束。
+                fitInsetsTypes = 0
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+
+    private fun getSafeBounds(): OverlayPosition.SafeBounds {
+        val wm = windowManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
+            val metrics = wm.currentWindowMetrics
+            val b = metrics.bounds
+            val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+            )
+            return OverlayPosition.SafeBounds(
+                left = insets.left,
+                top = insets.top,
+                right = b.width() - insets.right,
+                bottom = b.height() - insets.bottom
+            )
+        }
+        val d = resources.displayMetrics
+        val statusBarH = resources.getIdentifier("status_bar_height", "dimen", "android")
+            .takeIf { it > 0 }
+            ?.let { resources.getDimensionPixelSize(it) } ?: 0
+        return OverlayPosition.SafeBounds(
+            left = 0,
+            top = statusBarH,
+            right = d.widthPixels,
+            bottom = d.heightPixels
+        )
+    }
+
+    private fun repositionButton(btn: View) {
+        if (!btn.isAttachedToWindow) return
+        cancelSnapAnimation()
+        val lp = btn.layoutParams as WindowManager.LayoutParams
+        val btnW = btn.width.takeIf { it > 0 } ?: dp(48)
+        val btnH = btn.height.takeIf { it > 0 } ?: dp(48)
+        val (x, y) = OverlayPosition.resolvePosition(
+            bounds = getSafeBounds(),
+            btnW = btnW,
+            btnH = btnH,
+            marginPx = dp(EDGE_MARGIN_DP),
+            snapRight = snapRight,
+            yRatio = yRatio
+        )
+        lp.gravity = Gravity.START or Gravity.TOP
+        lp.x = x
+        lp.y = y
+        safeUpdateViewLayout(btn, lp)
+    }
+
     private fun onButtonTouch(view: View, event: MotionEvent): Boolean {
-        when (event.action) {
+        val lp = view.layoutParams as WindowManager.LayoutParams
+        when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                cancelSnapAnimation()
                 dragStartRawX = event.rawX
                 dragStartRawY = event.rawY
-                mainHandler.removeCallbacks(dragExitRunnable)
-                mainHandler.postDelayed(dragEnterRunnable, 2000L)
+                dragStartLayoutX = lp.x
+                dragStartLayoutY = lp.y
+                isDragging = false
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
-                if (!isDragMode) {
-                    val dx = Math.abs((event.rawX - dragStartRawX).toInt())
-                    val dy = Math.abs((event.rawY - dragStartRawY).toInt())
-                    if (dx > dp(4) || dy > dp(4)) {
-                        mainHandler.removeCallbacks(dragEnterRunnable)
-                    }
-                    return true
+                val dx = event.rawX - dragStartRawX
+                val dy = event.rawY - dragStartRawY
+                if (!isDragging) {
+                    val slop = maxOf(ViewConfiguration.get(this).scaledTouchSlop, dp(DRAG_SLOP_DP))
+                    if (dx * dx + dy * dy < slop * slop) return true
+                    isDragging = true
+                    if (listPopup != null) hideList()
+                    view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    (view as? TextView)?.let { applyButtonColors(it, dragging = true) }
+                    view.animate().alpha(0.86f).setDuration(90L).start()
                 }
-                val dx = (event.rawX - dragStartRawX).toInt()
-                val dy = (event.rawY - dragStartRawY).toInt()
-                val lp = view.layoutParams as WindowManager.LayoutParams
-                val metrics = resources.displayMetrics
-                val btnW = view.width.takeIf { it > 0 } ?: dp(76)
-                val btnH = view.height.takeIf { it > 0 } ?: dp(76)
-                lp.x = (dragStartLayoutX + dx).coerceIn(0, (metrics.widthPixels - btnW).coerceAtLeast(0))
-                lp.y = (dragStartLayoutY + dy).coerceIn(0, (metrics.heightPixels - btnH).coerceAtLeast(0))
+                val btnW = view.width.takeIf { it > 0 } ?: dp(48)
+                val btnH = view.height.takeIf { it > 0 } ?: dp(48)
+                val (nx, ny) = OverlayPosition.clampDrag(
+                    bounds = getSafeBounds(),
+                    btnW = btnW,
+                    btnH = btnH,
+                    rawX = dragStartLayoutX + dx.toInt(),
+                    rawY = dragStartLayoutY + dy.toInt()
+                )
+                lp.x = nx
+                lp.y = ny
                 safeUpdateViewLayout(view, lp)
                 return true
             }
             MotionEvent.ACTION_UP -> {
-                mainHandler.removeCallbacks(dragEnterRunnable)
-                if (isDragMode) {
-                    finalizePosition(view)
-                    mainHandler.postDelayed(dragExitRunnable, 1000L)
+                if (isDragging) {
+                    finishDragAndSnap(view)
                 } else {
                     if (listPopup != null) hideList() else showList()
                 }
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
-                mainHandler.removeCallbacks(dragEnterRunnable)
-                if (isDragMode) {
-                    finalizePosition(view)
-                    mainHandler.postDelayed(dragExitRunnable, 1000L)
+                if (isDragging) {
+                    finishDragAndSnap(view)
                 }
                 return true
             }
@@ -490,51 +509,51 @@ class QuickSendOverlayService : android.app.Service() {
         return false
     }
 
-    private fun finalizePosition(view: View) {
-        val location = IntArray(2)
-        view.getLocationOnScreen(location)
-        val w = view.width
-        val h = view.height
-        if (w <= 0 || h <= 0) return
-
-        val centerX = location[0] + w / 2
-        val centerY = location[1] + h / 2
-
-        val metrics = resources.displayMetrics
-        val screenW = metrics.widthPixels
-        val screenH = metrics.heightPixels
-
-        val keyboardH = getKeyboardHeight(view)
-        val usableH = screenH - keyboardH
-
-        val gravX = if (centerX < screenW / 2) Gravity.START else Gravity.END
-        val gravY = if (centerY < usableH / 4) Gravity.TOP else Gravity.BOTTOM
-
-        buttonX = if (gravX == Gravity.START) location[0] else screenW - (location[0] + w)
-        buttonY = if (gravY == Gravity.TOP) location[1] else usableH - (location[1] + h)
-        buttonGravity = gravX or gravY
-
+    private fun finishDragAndSnap(view: View) {
+        isDragging = false
+        (view as? TextView)?.let { applyButtonColors(it, dragging = false) }
+        view.animate().alpha(1f).setDuration(140L).start()
         val lp = view.layoutParams as WindowManager.LayoutParams
-        lp.gravity = buttonGravity
-        lp.x = buttonX
-        lp.y = buttonY
-        safeUpdateViewLayout(view, lp)
-
+        val btnW = view.width.takeIf { it > 0 } ?: dp(48)
+        val btnH = view.height.takeIf { it > 0 } ?: dp(48)
+        val target = OverlayPosition.snapResult(
+            bounds = getSafeBounds(),
+            btnW = btnW,
+            btnH = btnH,
+            marginPx = dp(EDGE_MARGIN_DP),
+            currentX = lp.x,
+            currentY = lp.y
+        )
+        snapRight = target.snapRight
+        yRatio = target.yRatio
         savePosition()
+        animateButtonTo(view, lp.x, lp.y, target.targetX, target.targetY)
     }
 
-    private fun getKeyboardHeight(view: View): Int {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return 0
-        return view.rootWindowInsets?.getInsets(WindowInsets.Type.ime())?.bottom ?: 0
-    }
-
-    private fun adjustForKeyboard(view: View) {
-        if (!view.isAttachedToWindow) return
-        val keyboardH = getKeyboardHeight(view)
-        if (keyboardH <= 0 || (buttonGravity and Gravity.BOTTOM) == 0) return
+    private fun animateButtonTo(view: View, fromX: Int, fromY: Int, toX: Int, toY: Int) {
+        cancelSnapAnimation()
+        if (fromX == toX && fromY == toY) return
         val lp = view.layoutParams as WindowManager.LayoutParams
-        lp.y = buttonY + keyboardH
-        safeUpdateViewLayout(view, lp)
+        snapAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = SNAP_ANIM_DURATION_MS
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                if (!view.isAttachedToWindow) {
+                    anim.cancel()
+                    return@addUpdateListener
+                }
+                val f = anim.animatedValue as Float
+                lp.x = fromX + ((toX - fromX) * f).toInt()
+                lp.y = fromY + ((toY - fromY) * f).toInt()
+                safeUpdateViewLayout(view, lp)
+            }
+            start()
+        }
+    }
+
+    private fun cancelSnapAnimation() {
+        snapAnimator?.cancel()
+        snapAnimator = null
     }
 
     private fun showList() {
@@ -584,16 +603,6 @@ class QuickSendOverlayService : android.app.Service() {
             contentDescription = getString(R.string.overlay_close)
             setOnClickListener { hideList() }
         }
-        val dragModeBtn = ImageButton(this).apply {
-            setImageResource(R.drawable.ic_drag_handle)
-            setBackgroundColor(Color.TRANSPARENT)
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            contentDescription = getString(R.string.overlay_drag_mode)
-            setOnClickListener {
-                hideList()
-                mainHandler.post { buttonView?.let { dragEnterRunnable.run() } }
-            }
-        }
         val settingsBtn = ImageButton(this).apply {
             setImageResource(R.drawable.ic_settings)
             setBackgroundColor(Color.TRANSPARENT)
@@ -617,7 +626,6 @@ class QuickSendOverlayService : android.app.Service() {
                 title,
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT).apply { weight = 1f }
             )
-            addView(dragModeBtn)
             addView(settingsBtn)
             addView(closeBtn)
         }
@@ -641,44 +649,39 @@ class QuickSendOverlayService : android.app.Service() {
             )
         }
 
-        val btnLoc = IntArray(2)
-        buttonView?.getLocationOnScreen(btnLoc)
-        val btnW = buttonView?.width?.takeIf { it > 0 } ?: dp(76)
-        val btnH = buttonView?.height?.takeIf { it > 0 } ?: dp(76)
-        val btnCenterX = btnLoc[0] + btnW / 2
-        val btnCenterY = btnLoc[1] + btnH / 2
+        val safe = getSafeBounds()
+        val btnLp = buttonView?.layoutParams as? WindowManager.LayoutParams
+        val btnW = buttonView?.width?.takeIf { it > 0 } ?: dp(48)
+        val btnH = buttonView?.height?.takeIf { it > 0 } ?: dp(48)
+        val btnX = btnLp?.x ?: safe.left
+        val btnY = btnLp?.y ?: safe.top
+        val btnCenterX = btnX + btnW / 2
+        val btnCenterY = btnY + btnH / 2
 
-        val d = resources.displayMetrics
-        val screenW = d.widthPixels
-        val screenH = d.heightPixels
+        val margin = dp(EDGE_MARGIN_DP)
+        val availW = (safe.right - safe.left - margin * 2).coerceAtLeast(dp(160))
+        val availH = (safe.bottom - safe.top - margin * 2).coerceAtLeast(dp(120))
+        val popupW = minOf(dp(280), availW)
+        val popupH = minOf(dp(420), availH)
+        val isLeftSide = btnCenterX < (safe.left + safe.right) / 2
 
-        val margin = dp(6)
-        val popupW = minOf(dp(280), (screenW - dp(16)).coerceAtLeast(dp(160)))
-        val popupH = minOf(dp(420), (screenH - dp(16)).coerceAtLeast(dp(120)))
-        val isLeftSide = btnCenterX < screenW / 2
-
-        val px: Int
-        val popupGravX: Int
-        if (isLeftSide) {
-            popupGravX = Gravity.START
-            px = (btnLoc[0] + btnW + margin).coerceIn(0, (screenW - popupW).coerceAtLeast(0))
+        val minPopupX = safe.left + margin
+        val maxPopupX = (safe.right - margin - popupW).coerceAtLeast(minPopupX)
+        val px = if (isLeftSide) {
+            (btnX + btnW + margin).coerceIn(minPopupX, maxPopupX)
         } else {
-            popupGravX = Gravity.END
-            px = (screenW - btnLoc[0] + margin).coerceIn(0, (screenW - popupW).coerceAtLeast(0))
+            (btnX - margin - popupW).coerceIn(minPopupX, maxPopupX)
         }
-        val py = (btnCenterY - popupH / 2).coerceIn(0, (screenH - popupH).coerceAtLeast(0))
+        val minPopupY = safe.top + margin
+        val maxPopupY = (safe.bottom - margin - popupH).coerceAtLeast(minPopupY)
+        val py = (btnCenterY - popupH / 2).coerceIn(minPopupY, maxPopupY)
 
-        val popupLp = WindowManager.LayoutParams(
-            popupW,
-            popupH,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = popupGravX or Gravity.TOP
-            x = px
+        val popupLp = createOverlayLayoutParams(
+            width = popupW,
+            height = popupH,
+            x = px,
             y = py
-        }
+        )
         val added = runCatching { wm.addView(container, popupLp) }
             .onFailure { AppLog.w(TAG, "addView(listPopup) failed: ${it.message}") }
             .isSuccess
@@ -721,7 +724,71 @@ class QuickSendOverlayService : android.app.Service() {
 
     companion object {
         private const val TAG = "QuickSendOverlayService"
+        private const val DRAG_SLOP_DP = 10
+        private const val EDGE_MARGIN_DP = 6
+        private const val SNAP_ANIM_DURATION_MS = 180L
         private val RECONNECT_DELAYS_MS = longArrayOf(2_000L, 5_000L, 15_000L)
         const val ACTION_HIDE = "org.fcitx.fcitx5.android.plugin.quicksend.HIDE"
+    }
+}
+
+/**
+ * 悬浮按钮安全区坐标与边缘吸附的纯计算逻辑，便于单元测试与横竖屏一致还原。
+ */
+internal object OverlayPosition {
+    const val DEFAULT_SNAP_RIGHT = true
+    const val DEFAULT_Y_RATIO = 0.58f
+
+    data class SafeBounds(val left: Int, val top: Int, val right: Int, val bottom: Int)
+    data class SnapTarget(val snapRight: Boolean, val targetX: Int, val targetY: Int, val yRatio: Float)
+
+    fun clampDrag(bounds: SafeBounds, btnW: Int, btnH: Int, rawX: Int, rawY: Int): Pair<Int, Int> {
+        val minX = bounds.left
+        val maxX = (bounds.right - btnW).coerceAtLeast(minX)
+        val minY = bounds.top
+        val maxY = (bounds.bottom - btnH).coerceAtLeast(minY)
+        return rawX.coerceIn(minX, maxX) to rawY.coerceIn(minY, maxY)
+    }
+
+    fun resolvePosition(
+        bounds: SafeBounds,
+        btnW: Int,
+        btnH: Int,
+        marginPx: Int,
+        snapRight: Boolean,
+        yRatio: Float
+    ): Pair<Int, Int> {
+        val minX = bounds.left + marginPx
+        val maxX = (bounds.right - marginPx - btnW).coerceAtLeast(minX)
+        val minY = bounds.top + marginPx
+        val maxY = (bounds.bottom - marginPx - btnH).coerceAtLeast(minY)
+        val x = if (snapRight) maxX else minX
+        val y = minY + ((maxY - minY) * yRatio.coerceIn(0f, 1f)).toInt()
+        return x to y
+    }
+
+    fun snapResult(
+        bounds: SafeBounds,
+        btnW: Int,
+        btnH: Int,
+        marginPx: Int,
+        currentX: Int,
+        currentY: Int
+    ): SnapTarget {
+        val centerX = currentX + btnW / 2
+        val midX = (bounds.left + bounds.right) / 2
+        val snapRight = centerX >= midX
+        val minX = bounds.left + marginPx
+        val maxX = (bounds.right - marginPx - btnW).coerceAtLeast(minX)
+        val minY = bounds.top + marginPx
+        val maxY = (bounds.bottom - marginPx - btnH).coerceAtLeast(minY)
+        val targetX = if (snapRight) maxX else minX
+        val targetY = currentY.coerceIn(minY, maxY)
+        val ratio = if (maxY > minY) {
+            ((targetY - minY).toFloat() / (maxY - minY)).coerceIn(0f, 1f)
+        } else {
+            DEFAULT_Y_RATIO
+        }
+        return SnapTarget(snapRight = snapRight, targetX = targetX, targetY = targetY, yRatio = ratio)
     }
 }
