@@ -10,58 +10,78 @@ import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineRecognizer
 import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.RecognitionConfig
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.VoiceLog
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 全局单例：进程内保持 Sherpa [OnlineRecognizer] 加载状态。
+ * 全局单例：进程内保持 Sherpa [OnlineRecognizer] 加载状态，并通过引用计数防止 native UAF。
  *
- * 模型文件到原生对象的加载一次性完成，后续所有 [SherpaRecognizer] 共享同一实例。
- * 插件不销毁则模型常驻内存，避免每次语音会话重新加载（~1s-5s）。
- * [RecognitionConfig] 变更时自动释放旧模型并重载。
+ * 只有当指向同一原生实例的活跃 [SherpaRecognizer] 会话计数降为 0 时，才在后台线程释放 C++ 句柄；
+ * 避免 [VoiceOverlayService.onDestroy] 在主线程阻塞等锁（ANR）或在 `sherpa-native` 线程尚未退出时
+ * 释放 `OnlineRecognizer` 造成 SIGSEGV。
  */
 object SherpaModelHolder {
 
-    @Volatile
-    private var recognizer: OnlineRecognizer? = null
+    private class ManagedRecognizer(val instance: OnlineRecognizer) {
+        var activeSessions = 0
+        var retired = false
+    }
 
-    @Volatile
-    private var loadedModelDir: File? = null
+    class Lease internal constructor(
+        val recognizer: OnlineRecognizer,
+        private val onRelease: () -> Unit
+    ) {
+        private val closed = AtomicBoolean(false)
+        fun release() {
+            if (closed.compareAndSet(false, true)) {
+                onRelease()
+            }
+        }
+    }
 
-    @Volatile
-    private var loadedConfigSig: String? = null
-
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
 
-    /**
-     * 获取或加载模型。首次调用时在 [Dispatchers.IO] 上加载（数秒），后续调用零开销返回。
-     * 若 [modelDir]、[names] 或 [config] 与已加载实例不同，会自动释放旧模型并重载。
-     */
-    suspend fun getOrLoad(
+    private var current: ManagedRecognizer? = null
+    private var loadedModelDir: File? = null
+    private var loadedNames: SherpaModelNames? = null
+    private var loadedConfigSig: String? = null
+
+    /** 获取或加载模型并借出一次会话租约；调用方必须在 native 线程彻底结束访问后调用 [Lease.release]。 */
+    suspend fun acquire(
         modelDir: File,
         names: SherpaModelNames = SherpaModelNames(),
         config: RecognitionConfig = RecognitionConfig()
-    ): OnlineRecognizer {
+    ): Lease = withContext(Dispatchers.IO) {
         val sig = config.toSignature()
-        val cached = recognizer
-        if (cached != null && loadedModelDir == modelDir && loadedConfigSig == sig) return cached
-
-        return withContext(Dispatchers.IO) {
-            synchronized(lock) {
-                val sig2 = config.toSignature()
-                if (recognizer != null && loadedModelDir == modelDir && loadedConfigSig == sig2) {
-                    return@synchronized recognizer!!
+        val managed: ManagedRecognizer
+        var toDispose: OnlineRecognizer? = null
+        synchronized(lock) {
+            val existing = current
+            if (existing != null && !existing.retired &&
+                loadedModelDir == modelDir && loadedNames == names && loadedConfigSig == sig
+            ) {
+                existing.activeSessions++
+                managed = existing
+            } else {
+                if (existing != null) {
+                    existing.retired = true
+                    if (existing.activeSessions == 0) {
+                        toDispose = existing.instance
+                    }
+                    current = null
+                    loadedModelDir = null
+                    loadedNames = null
+                    loadedConfigSig = null
                 }
-                // 释放旧实例
-                recognizer?.release()
-                recognizer = null
-                loadedConfigSig = null
-                loadedModelDir = null
-
-                VoiceLog.i(TAG, "loading model from $modelDir (config=$sig2)")
+                VoiceLog.i(TAG, "loading model from $modelDir (config=$sig)")
                 val files = SherpaModelFiles.resolve(modelDir, names)
                 val recognizerConfig = OnlineRecognizerConfig(
                     modelConfig = OnlineModelConfig(
@@ -85,30 +105,61 @@ object SherpaModelHolder {
                         rule3 = EndpointRule(false, 0.0f, config.endpointMaxUtterance)
                     )
                 )
-                val rec = OnlineRecognizer(config = recognizerConfig)
-                recognizer = rec
+                val created = ManagedRecognizer(OnlineRecognizer(config = recognizerConfig))
+                created.activeSessions = 1
+                current = created
                 loadedModelDir = modelDir
-                loadedConfigSig = sig2
+                loadedNames = names
+                loadedConfigSig = sig
                 VoiceLog.i(TAG, "model loaded into memory")
-                rec
+                managed = created
+            }
+        }
+        toDispose?.let { runCatching { it.release() } }
+        Lease(managed.instance) { releaseLease(managed) }
+    }
+
+    /**
+     * 异步释放当前加载的模型（不阻塞主线程，且等待活跃会话全部退出后再释放原生句柄）。
+     */
+    fun releaseAsync() {
+        ioScope.launch {
+            var toDispose: OnlineRecognizer? = null
+            synchronized(lock) {
+                val existing = current ?: return@launch
+                existing.retired = true
+                current = null
+                loadedModelDir = null
+                loadedNames = null
+                loadedConfigSig = null
+                if (existing.activeSessions == 0) {
+                    toDispose = existing.instance
+                } else {
+                    VoiceLog.i(TAG, "model retired, deferring native release (active=${existing.activeSessions})")
+                }
+            }
+            if (toDispose != null) {
+                runCatching { toDispose!!.release() }
+                VoiceLog.i(TAG, "model released")
             }
         }
     }
 
-    /**
-     * 强制释放已加载模型（同步）。在语音悬浮窗关闭（[VoiceOverlayService.onDestroy]）时调用，
-     * 释放本会话加载的本地模型内存（含远端失败/强制本地的回退场景）。
-     *
-     * 安全性：[SherpaRecognizer.releaseNow] 只释放 stream/AudioRecord，不碰共享的 OnlineRecognizer，
-     * 由本方法唯一负责其原生句柄释放；调用前控制器已 join native 线程，无并发访问。
-     */
-    fun release() {
+    private fun releaseLease(managed: ManagedRecognizer) {
+        var toDispose: OnlineRecognizer? = null
         synchronized(lock) {
-            recognizer?.release()
-            recognizer = null
-            loadedModelDir = null
-            loadedConfigSig = null
-            VoiceLog.i(TAG, "model released")
+            if (managed.activeSessions > 0) {
+                managed.activeSessions--
+            }
+            if (managed.retired && managed.activeSessions == 0) {
+                toDispose = managed.instance
+            }
+        }
+        if (toDispose != null) {
+            ioScope.launch {
+                runCatching { toDispose!!.release() }
+                VoiceLog.i(TAG, "deferred model released")
+            }
         }
     }
 

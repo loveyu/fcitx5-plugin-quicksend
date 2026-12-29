@@ -19,49 +19,28 @@ import kotlinx.coroutines.withContext
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.RecognitionEvent
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.SpeechRecognizer
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.VoiceLog
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 基于 Sherpa-ONNX 的本地流式识别器（中文 Zipformer-transducer）。
  *
- * 模型由 [SherpaModelHolder] 全局加载、进程内共享；本类只负责单次录音会话
- * （stream + AudioRecord + 录音循环）。暂停/恢复通过 [pauseRecording]/[resumeRecording]
- * 控制录音而不销毁原生对象。
- *
- * 录音：16kHz 单声道 PCM16；识别：OnlineRecognizer 流式，~10fps 产出 Partial；
- * [stop] 触发 inputFinished 并产出 Final；[cancel] 直接清理不产出结果。
- *
- * 调用方须先授予 RECORD_AUDIO。
- *
- * 线程模型：**所有 stream/record 原生对象只在唯一的 [nativeThread] 上创建、
- * 使用、释放**。[start]/[stop]/[cancel]/[releaseNow] 仅翻转 volatile 标志并 join 该线程，
- * 绝不直接接触原生对象——从而避免在识别循环仍在调用 acceptWaveform/decode 时释放原生句柄
- * 造成 use-after-free。
+ * 线程模型：**所有 stream/record 原生对象只在唯一的 [nativeThread] 上创建、使用、释放**；
+ * 且通过 [SherpaModelHolder.Lease] 在 `nativeThread` 彻底退出后才归还模型租约，杜绝 native UAF。
  */
 class SherpaRecognizer(
-    private val onlineRec: OnlineRecognizer
+    private val lease: SherpaModelHolder.Lease
 ) : SpeechRecognizer {
 
+    private val onlineRec: OnlineRecognizer get() = lease.recognizer
     private val sampleRate = 16000
-
     private val eventChannel = Channel<RecognitionEvent>(Channel.BUFFERED)
+    private val sessionLaunched = AtomicBoolean(false)
 
-    /** 识别循环运行标志，仅由 nativeThread 读取、由控制方法置 false。 */
-    @Volatile
-    private var running = false
-
-    /** true=暂停录音但保留 stream；仅 nativeThread 读取。[pauseRecording]/[resumeRecording] 翻转。 */
-    @Volatile
-    private var paused = false
-
-    /** true=stop 时 flush 最终结果（Final）；false=cancel 丢弃。 */
-    @Volatile
-    private var commitFinal = false
-
-    @Volatile
-    private var started = false
-
-    @Volatile
-    private var nativeThread: Thread? = null
+    @Volatile private var running = false
+    @Volatile private var paused = false
+    @Volatile private var commitFinal = false
+    @Volatile private var started = false
+    @Volatile private var nativeThread: Thread? = null
 
     private var stream: OnlineStream? = null
     private var record: AudioRecord? = null
@@ -74,6 +53,7 @@ class SherpaRecognizer(
         val ready = CompletableDeferred<Boolean>()
         running = true
         commitFinal = false
+        sessionLaunched.set(true)
         val t = Thread({ runNativeSession(ready) }, "sherpa-native").apply { isDaemon = true }
         nativeThread = t
         t.start()
@@ -95,8 +75,11 @@ class SherpaRecognizer(
                 runCatching { ar.release() }
                 throw IllegalStateException("AudioRecord initialization failed")
             }
-            ar.startRecording()
+            // 先挂入字段再启动录音，避免 startRecording 抛异常时泄漏底层 AudioRecord
             record = ar
+            if (!paused) {
+                ar.startRecording()
+            }
 
             ready.complete(true)
 
@@ -108,7 +91,7 @@ class SherpaRecognizer(
                     st.inputFinished()
                     while (onlineRec.isReady(st)) onlineRec.decode(st)
                     val text = onlineRec.getResult(st).text.trim()
-                    VoiceLog.i(TAG, "native: final=\"$text\"")
+                    VoiceLog.i(TAG, "native: final (${text.length} chars)")
                     eventChannel.trySend(RecognitionEvent.Final(text))
                 } catch (e: Throwable) {
                     VoiceLog.e(TAG, "native: flush final failed", e)
@@ -121,6 +104,7 @@ class SherpaRecognizer(
             ready.complete(false)
         } finally {
             cleanup()
+            lease.release()
             VoiceLog.i(TAG, "native: cleanup done")
             runCatching { eventChannel.close() }
         }
@@ -134,16 +118,23 @@ class SherpaRecognizer(
         while (running) {
             if (paused) {
                 if (ar.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    ar.stop()
+                    runCatching { ar.stop() }
                 }
-                Thread.sleep(100)
+                try {
+                    Thread.sleep(100)
+                } catch (_: InterruptedException) {
+                    if (!running) break
+                }
                 continue
             }
             if (ar.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                 ar.startRecording()
             }
             val n = ar.read(buf16, 0, samplesPerRead)
-            if (n <= 0) continue
+            if (n < 0) {
+                throw IllegalStateException("AudioRecord.read failed with error code $n")
+            }
+            if (n == 0) continue
             for (i in 0 until n) {
                 bufFloat[i] = buf16[i] / 32768.0f
             }
@@ -158,13 +149,13 @@ class SherpaRecognizer(
     }
 
     override fun pauseRecording() {
-        if (!started || paused) return
+        if (paused) return
         VoiceLog.i(TAG, "pauseRecording")
         paused = true
     }
 
     override fun resumeRecording() {
-        if (!started || !paused) return
+        if (!paused) return
         VoiceLog.i(TAG, "resumeRecording")
         paused = false
     }
@@ -174,6 +165,7 @@ class SherpaRecognizer(
         VoiceLog.i(TAG, "stop")
         commitFinal = true
         running = false
+        nativeThread?.interrupt()
         awaitNativeThread()
         started = false
     }
@@ -183,6 +175,7 @@ class SherpaRecognizer(
         VoiceLog.i(TAG, "cancel")
         commitFinal = false
         running = false
+        nativeThread?.interrupt()
         awaitNativeThread()
         started = false
     }
@@ -196,15 +189,18 @@ class SherpaRecognizer(
     }
 
     /**
-     * 同步强制释放（不等待识别循环产出结果）。用于服务销毁等不可挂起的场景，幂等。
-     * 仅释放 stream + AudioRecord，不释放共享的 [onlineRec]（由 [SherpaModelHolder] 管理）。
+     * 非阻塞强制释放：仅通知 native 线程退出并关闭事件流，不在主线程同步 join 避免 ANR；
+     * 若会话尚未启动则直接归还模型租约，已启动的会话由 native 线程退出时在 finally 归还。
      */
     override fun releaseNow() {
         VoiceLog.i(TAG, "releaseNow")
         commitFinal = false
         running = false
-        nativeThread?.let { runCatching { it.join(2_000) } }
+        nativeThread?.interrupt()
         nativeThread = null
+        if (!sessionLaunched.get()) {
+            lease.release()
+        }
         runCatching { eventChannel.close() }
     }
 

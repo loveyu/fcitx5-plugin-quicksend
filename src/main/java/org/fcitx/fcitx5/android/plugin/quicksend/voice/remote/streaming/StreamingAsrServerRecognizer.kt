@@ -5,7 +5,6 @@
 package org.fcitx.fcitx5.android.plugin.quicksend.voice.remote.streaming
 
 import okhttp3.Request
-import okhttp3.Response
 import okhttp3.WebSocket
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.ErrorKind
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.RecognitionEvent
@@ -29,7 +28,7 @@ class StreamingAsrServerRecognizer(
     override val tag: String = "RemoteASR"
     override val requiresListeningState: Boolean = true
 
-    override fun buildRequest(): Request = authToken?.let { token ->
+    override suspend fun buildRequest(): Request = authToken?.let { token ->
         Request.Builder().url(serverUrl)
             .addHeader("Authorization", "Bearer $token")
             .build()
@@ -71,9 +70,7 @@ class StreamingAsrServerRecognizer(
                     VoiceLog.w(tag, "server recoverable timeout: $msg → soft finalize")
                     val finalText = lastPartialText
                     lastPartialText = ""
-                    val fe = RecognitionEvent.Final(finalText)
-                    eventChannel.trySend(fe)
-                    markFinal(fe)
+                    markFinal(RecognitionEvent.Final(finalText))
                 } else {
                     VoiceLog.w(tag, "server error: $msg (fatal=$fatal)")
                     if (fatal) {
@@ -87,11 +84,9 @@ class StreamingAsrServerRecognizer(
 
     /**
      * 优先看 HTTP 状态码，其次服务端 JSON 体里的 `code` 字段（auth/overload）。
-     * response==null（连不上/非 HTTP 错误）→ [ErrorKind.Generic] → 上层回退本地。
+     * code==0（连不上/非 HTTP 错误）→ [ErrorKind.Generic] → 上层回退本地。
      */
-    override fun classifyFailure(t: Throwable, response: Response?): ErrorKind {
-        val code = response?.code ?: 0
-        val body = runCatching { response?.body?.string() }.getOrNull()
+    override fun classifyFailure(t: Throwable, code: Int, body: String?): ErrorKind {
         val serverCode = body?.let {
             runCatching { JSONObject(it).optString("code").ifEmpty { null } }.getOrNull()
         }

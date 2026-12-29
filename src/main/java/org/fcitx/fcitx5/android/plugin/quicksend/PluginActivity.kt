@@ -113,7 +113,8 @@ private fun PluginScreen(onBack: () -> Unit) {
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                overlayEnabled = prefs.getBoolean(QuickSendPrefs.OVERLAY_ENABLED, false)
+                overlayEnabled = prefs.getBoolean(QuickSendPrefs.OVERLAY_ENABLED, false) &&
+                    Settings.canDrawOverlays(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -126,8 +127,7 @@ private fun PluginScreen(onBack: () -> Unit) {
             if (!Settings.canDrawOverlays(context)) return
             context.startService(intent)
         } else {
-            intent.action = QuickSendOverlayService.ACTION_HIDE
-            context.startService(intent)
+            context.stopService(intent)
         }
     }
 
@@ -269,8 +269,8 @@ private fun PluginScreen(onBack: () -> Unit) {
             confirmButton = {
                 TextButton(onClick = {
                     deleteTarget = null
-                    scope.launch {
-                        withContext(Dispatchers.IO) { QuickSendManager.delete(entry.id) }
+                    QuickSendManager.launch {
+                        QuickSendManager.delete(entry.id)
                     }
                 }) { Text(stringResource(R.string.confirm)) }
             },

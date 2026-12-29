@@ -99,6 +99,10 @@ class QuickSendOverlayService : android.app.Service() {
 
     private var remoteService: IQuickSendService? = null
     private var registered = false
+    private var isBound = false
+    private var destroyed = false
+    private var reconnectAttempts = 0
+    private var reconnectRunnable: Runnable? = null
 
     private val prefs by lazy { getSharedPreferences(QuickSendPrefs.FILE, MODE_PRIVATE) }
 
@@ -108,13 +112,43 @@ class QuickSendOverlayService : android.app.Service() {
         QuickSendPrefs.OVERLAY_BG_COLOR_NIGHT,
         QuickSendPrefs.OVERLAY_TEXT_COLOR_NIGHT
     )
+    private val positionKeys = setOf(
+        QuickSendPrefs.OVERLAY_X,
+        QuickSendPrefs.OVERLAY_Y,
+        QuickSendPrefs.OVERLAY_GRAVITY
+    )
 
     private val prefsChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key in colorKeys) {
-            buttonView?.let { btn ->
+        when {
+            key in colorKeys -> {
+                buttonView?.let { btn ->
+                    mainHandler.post {
+                        applyButtonColors(btn as TextView)
+                        if (isDragMode) applyDragBorder(btn as TextView)
+                    }
+                }
+            }
+            key == QuickSendPrefs.BUTTON_TEXT -> {
+                buttonView?.let { btn ->
+                    mainHandler.post {
+                        (btn as? TextView)?.text = prefs.getString(
+                            QuickSendPrefs.BUTTON_TEXT,
+                            QuickSendPrefs.BUTTON_TEXT_DEFAULT
+                        )
+                    }
+                }
+            }
+            key in positionKeys && !isDragMode -> {
                 mainHandler.post {
-                    applyButtonColors(btn as TextView)
-                    if (isDragMode) applyDragBorder(btn as TextView)
+                    positionLoaded = false
+                    val btn = buttonView ?: return@post
+                    if (!btn.isAttachedToWindow) return@post
+                    loadPosition()
+                    val lp = btn.layoutParams as WindowManager.LayoutParams
+                    lp.gravity = buttonGravity
+                    lp.x = buttonX
+                    lp.y = buttonY
+                    safeUpdateViewLayout(btn, lp)
                 }
             }
         }
@@ -179,11 +213,13 @@ class QuickSendOverlayService : android.app.Service() {
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, service: IBinder) {
+            cancelReconnect()
+            reconnectAttempts = 0
             val s = IQuickSendService.Stub.asInterface(service)
             remoteService = s
-            runCatching {
-                s.registerInputWindowStateListener(listener)
-                registered = true
+            scope.launch(Dispatchers.IO) {
+                val ok = runCatching { s.registerInputWindowStateListener(listener) }.isSuccess
+                if (ok) registered = true
             }
         }
 
@@ -195,21 +231,26 @@ class QuickSendOverlayService : android.app.Service() {
                 hideButton()
             }
         }
+
+        override fun onBindingDied(name: ComponentName) {
+            AppLog.w(TAG, "Binding died for QuickSendService, reconnecting")
+            handleDeadBinding()
+        }
+
+        override fun onNullBinding(name: ComponentName) {
+            AppLog.w(TAG, "Null binding for QuickSendService")
+            handleDeadBinding()
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        destroyed = false
         windowManager = getSystemService(WINDOW_SERVICE) as? WindowManager
         prefs.registerOnSharedPreferenceChangeListener(prefsChangeListener)
-        runCatching {
-            bindService(
-                Intent("$fcitxAppId.quicksend.IPC").setPackage(fcitxAppId),
-                connection,
-                Context.BIND_AUTO_CREATE
-            )
-        }
+        bindRemote()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -217,21 +258,103 @@ class QuickSendOverlayService : android.app.Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (!isBound && !destroyed) {
+            bindRemote()
+        }
         // 保持 Service 常驻以维持输入法状态监听；按钮本身由 listener 回调按需显隐。
         return START_STICKY
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        hideList()
+        buttonView?.let { btn ->
+            if (btn.isAttachedToWindow) {
+                applyButtonColors(btn as TextView)
+                if (isDragMode) applyDragBorder(btn)
+                positionLoaded = false
+                loadPosition()
+                val lp = btn.layoutParams as WindowManager.LayoutParams
+                lp.gravity = buttonGravity
+                lp.x = buttonX
+                lp.y = buttonY
+                safeUpdateViewLayout(btn, lp)
+            }
+        }
+    }
+
     override fun onDestroy() {
+        destroyed = true
+        cancelReconnect()
         mainHandler.removeCallbacks(dragEnterRunnable)
         mainHandler.removeCallbacks(dragExitRunnable)
         removeAll()
         runCatching { prefs.unregisterOnSharedPreferenceChangeListener(prefsChangeListener) }
-        runCatching { if (registered) remoteService?.unregisterInputWindowStateListener(listener) }
+        val serviceToUnregister = if (registered) remoteService else null
         registered = false
-        runCatching { if (remoteService != null) unbindService(connection) }
-        remoteService = null
+        if (serviceToUnregister != null) {
+            runCatching { serviceToUnregister.unregisterInputWindowStateListener(listener) }
+        }
+        unbindRemote()
         scope.cancel()
         super.onDestroy()
+    }
+
+    private fun bindRemote() {
+        if (isBound || destroyed) return
+        cancelReconnect()
+        try {
+            val ok = bindService(
+                Intent("$fcitxAppId.quicksend.IPC").setPackage(fcitxAppId),
+                connection,
+                Context.BIND_AUTO_CREATE
+            )
+            if (ok) {
+                isBound = true
+            } else {
+                runCatching { unbindService(connection) }
+                AppLog.w(TAG, "bindService returned false")
+            }
+        } catch (e: SecurityException) {
+            runCatching { unbindService(connection) }
+            AppLog.e(TAG, "bindService denied", e)
+        }
+    }
+
+    private fun unbindRemote() {
+        remoteService = null
+        if (isBound) {
+            runCatching { unbindService(connection) }
+            isBound = false
+        }
+    }
+
+    private fun handleDeadBinding() {
+        registered = false
+        unbindRemote()
+        mainHandler.post {
+            hideList()
+            hideButton()
+        }
+        if (destroyed || reconnectAttempts >= RECONNECT_DELAYS_MS.size) return
+        val delayMs = RECONNECT_DELAYS_MS[reconnectAttempts++]
+        cancelReconnect()
+        val task = Runnable {
+            reconnectRunnable = null
+            if (!destroyed) bindRemote()
+        }
+        reconnectRunnable = task
+        mainHandler.postDelayed(task, delayMs)
+    }
+
+    private fun cancelReconnect() {
+        reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        reconnectRunnable = null
+    }
+
+    private fun safeUpdateViewLayout(view: View, lp: WindowManager.LayoutParams) {
+        if (!view.isAttachedToWindow) return
+        runCatching { windowManager?.updateViewLayout(view, lp) }
     }
 
     private fun showButton() {
@@ -265,7 +388,10 @@ class QuickSendOverlayService : android.app.Service() {
             y = buttonY
         }
         btn.setOnTouchListener { view, event -> onButtonTouch(view, event) }
-        runCatching { wm.addView(btn, lp) }
+        val added = runCatching { wm.addView(btn, lp) }
+            .onFailure { AppLog.w(TAG, "addView(button) failed: ${it.message}") }
+            .isSuccess
+        if (!added) return
         buttonView = btn
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -337,9 +463,9 @@ class QuickSendOverlayService : android.app.Service() {
                 val metrics = resources.displayMetrics
                 val btnW = view.width.takeIf { it > 0 } ?: dp(76)
                 val btnH = view.height.takeIf { it > 0 } ?: dp(76)
-                lp.x = (dragStartLayoutX + dx).coerceIn(0, metrics.widthPixels - btnW)
-                lp.y = (dragStartLayoutY + dy).coerceIn(0, metrics.heightPixels - btnH)
-                windowManager?.updateViewLayout(view, lp)
+                lp.x = (dragStartLayoutX + dx).coerceIn(0, (metrics.widthPixels - btnW).coerceAtLeast(0))
+                lp.y = (dragStartLayoutY + dy).coerceIn(0, (metrics.heightPixels - btnH).coerceAtLeast(0))
+                safeUpdateViewLayout(view, lp)
                 return true
             }
             MotionEvent.ACTION_UP -> {
@@ -392,7 +518,7 @@ class QuickSendOverlayService : android.app.Service() {
         lp.gravity = buttonGravity
         lp.x = buttonX
         lp.y = buttonY
-        windowManager?.updateViewLayout(view, lp)
+        safeUpdateViewLayout(view, lp)
 
         savePosition()
     }
@@ -403,11 +529,12 @@ class QuickSendOverlayService : android.app.Service() {
     }
 
     private fun adjustForKeyboard(view: View) {
+        if (!view.isAttachedToWindow) return
         val keyboardH = getKeyboardHeight(view)
         if (keyboardH <= 0 || (buttonGravity and Gravity.BOTTOM) == 0) return
         val lp = view.layoutParams as WindowManager.LayoutParams
         lp.y = buttonY + keyboardH
-        windowManager?.updateViewLayout(view, lp)
+        safeUpdateViewLayout(view, lp)
     }
 
     private fun showList() {
@@ -526,20 +653,20 @@ class QuickSendOverlayService : android.app.Service() {
         val screenH = d.heightPixels
 
         val margin = dp(6)
-        val popupW = dp(280)
-        val popupH = dp(420)
+        val popupW = minOf(dp(280), (screenW - dp(16)).coerceAtLeast(dp(160)))
+        val popupH = minOf(dp(420), (screenH - dp(16)).coerceAtLeast(dp(120)))
         val isLeftSide = btnCenterX < screenW / 2
 
         val px: Int
         val popupGravX: Int
         if (isLeftSide) {
             popupGravX = Gravity.START
-            px = btnLoc[0] + btnW + margin
+            px = (btnLoc[0] + btnW + margin).coerceIn(0, (screenW - popupW).coerceAtLeast(0))
         } else {
             popupGravX = Gravity.END
-            px = screenW - btnLoc[0] + margin
+            px = (screenW - btnLoc[0] + margin).coerceIn(0, (screenW - popupW).coerceAtLeast(0))
         }
-        val py = (btnCenterY - popupH / 2).coerceIn(0, screenH - popupH)
+        val py = (btnCenterY - popupH / 2).coerceIn(0, (screenH - popupH).coerceAtLeast(0))
 
         val popupLp = WindowManager.LayoutParams(
             popupW,
@@ -552,7 +679,13 @@ class QuickSendOverlayService : android.app.Service() {
             x = px
             y = py
         }
-        runCatching { wm.addView(container, popupLp) }
+        val added = runCatching { wm.addView(container, popupLp) }
+            .onFailure { AppLog.w(TAG, "addView(listPopup) failed: ${it.message}") }
+            .isSuccess
+        if (!added) {
+            adapter = null
+            return
+        }
         listPopup = container
     }
 
@@ -566,7 +699,12 @@ class QuickSendOverlayService : android.app.Service() {
         // 用悬浮窗自身已建立的连接发送，不依赖输入法主动绑定插件 MainService
         // （更新插件后输入法未重连时，RemoteServiceHolder 可能为空，但本连接仍可用）。
         val remote = remoteService
-        scope.launch { withContext(Dispatchers.IO) { QuickSendExecutor.execute(entry, remote) } }
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) { QuickSendExecutor.execute(entry, remote) }
+            if (!ok) {
+                Toast.makeText(applicationContext, R.string.send_unavailable, Toast.LENGTH_SHORT).show()
+            }
+        }
         hideList()
     }
 
@@ -582,6 +720,8 @@ class QuickSendOverlayService : android.app.Service() {
     private fun resolveColor(id: Int): Int = ContextCompat.getColor(this, id)
 
     companion object {
+        private const val TAG = "QuickSendOverlayService"
+        private val RECONNECT_DELAYS_MS = longArrayOf(2_000L, 5_000L, 15_000L)
         const val ACTION_HIDE = "org.fcitx.fcitx5.android.plugin.quicksend.HIDE"
     }
 }

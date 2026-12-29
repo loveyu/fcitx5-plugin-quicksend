@@ -5,18 +5,20 @@
 package org.fcitx.fcitx5.android.plugin.quicksend.voice.remote.alibaba
 
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import okhttp3.Request
-import okhttp3.Response
 import okhttp3.WebSocket
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.ErrorKind
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.RecognitionEvent
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.RemoteAsrException
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.VoiceLog
+import org.fcitx.fcitx5.android.plugin.quicksend.voice.net.ProxyConfig
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.remote.AlibabaCloudAsrBackend
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.remote.BaseWsStreamingRecognizer
 import org.json.JSONObject
+import java.net.URLEncoder
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 阿里云智能语音交互实时语音识别（SpeechTranscriber）。
@@ -52,30 +54,27 @@ class AlibabaCloudAsrRecognizer(private val config: AlibabaCloudAsrBackend) :
 
     /** StartTranscription 发出的 task_id，StopTranscription 时回传匹配。 */
     private var taskId: String = ""
-    /** 自动获取的 Token 缓存（内存，进程生命周期）。 */
-    @Volatile private var cachedToken: AlibabaCreateToken.TokenResult? = null
 
-    override fun buildRequest(): Request {
-        require(config.url.isNotBlank()) { "alibaba cloud url is empty" }
+    override suspend fun buildRequest(): Request {
+        val baseUrl = config.url.trim()
+        require(baseUrl.isNotBlank()) { "alibaba cloud url is empty" }
         require(config.appKey.isNotBlank()) { "alibaba cloud appKey is empty" }
         val token = resolveToken() ?: throw IllegalStateException("alibaba cloud token is empty and AK/SK not provided")
-        val wsUrl = "${config.url}?token=$token"
-        VoiceLog.i(tag, "wss to ${config.url.take(40)}... appKey=${config.appKey.takeMasked()}")
+        val sep = if ('?' in baseUrl) '&' else '?'
+        val wsUrl = "$baseUrl${sep}token=${URLEncoder.encode(token, "UTF-8")}"
+        VoiceLog.i(tag, "wss to ${baseUrl.take(40)}... appKey=${config.appKey.takeMasked()}")
         return Request.Builder().url(wsUrl).build()
     }
 
     /**
-     * 解析 Token：手动填入优先，否则用 AK/SK 自动获取（带内存缓存，过期自动刷新）。
-     *
-     * 网络调用经 [runBlocking] 切到 [Dispatchers.IO]——因为 [buildRequest] 非 suspend 且可能被
-     * 主线程协程调用，直接在主线程同步 HTTP 会触发 NetworkOnMainThreadException。
+     * 解析 Token：手动填入优先，否则用 AK/SK 自动获取（进程级按 accessKeyId 缓存，过期自动刷新）。
      */
-    private fun resolveToken(): String? {
+    private suspend fun resolveToken(): String? {
         if (config.token.isNotBlank()) return config.token
         if (!config.canAutoFetchToken) return null
 
-        // 检查缓存（未过期直接用，避免不必要请求）
-        val cached = cachedToken
+        val cacheKey = config.accessKeyId
+        val cached = tokenCache[cacheKey]
         if (cached != null && cached.isValid) {
             VoiceLog.d(tag, "using cached token, expires at ${cached.expireTime} " +
                 "(remaining ${(cached.expireTime - System.currentTimeMillis() / 1000)}s)")
@@ -83,11 +82,15 @@ class AlibabaCloudAsrRecognizer(private val config: AlibabaCloudAsrBackend) :
         }
 
         VoiceLog.i(tag, "auto-fetching token via CreateToken API")
-        val result = runBlocking(Dispatchers.IO) {
-            AlibabaCreateToken.fetchToken(config.accessKeyId, config.accessKeySecret)
+        val result = withContext(Dispatchers.IO) {
+            AlibabaCreateToken.fetchToken(
+                config.accessKeyId,
+                config.accessKeySecret,
+                ProxyConfig.fromUri(config.proxy)
+            )
         }
         if (result != null && result.isValid) {
-            cachedToken = result
+            tokenCache[cacheKey] = result
             VoiceLog.i(tag, "token fetched, expires at ${result.expireTime}")
             return result.id
         }
@@ -109,7 +112,8 @@ class AlibabaCloudAsrRecognizer(private val config: AlibabaCloudAsrBackend) :
             })
             put("payload", JSONObject().apply {
                 put("format", "pcm")
-                put("sample_rate", config.sampleRate)
+                // 录音线程固定采集 16kHz PCM，此处与实际采样率保持一致
+                put("sample_rate", sampleRate)
                 if (config.enableIntermediateResult) put("enable_intermediate_result", true)
                 if (config.enablePunctuationPrediction) put("enable_punctuation_prediction", true)
                 if (config.enableInverseTextNormalization) put("enable_inverse_text_normalization", true)
@@ -183,8 +187,7 @@ class AlibabaCloudAsrRecognizer(private val config: AlibabaCloudAsrBackend) :
     }
 
     /** WS 升级失败：401/403 → 鉴权；5xx → 过载。 */
-    override fun classifyFailure(t: Throwable, response: Response?): ErrorKind {
-        val code = response?.code ?: 0
+    override fun classifyFailure(t: Throwable, code: Int, body: String?): ErrorKind {
         return when {
             code == 401 || code == 403 -> ErrorKind.RemoteAuth
             code in 500..599 -> ErrorKind.RemoteOverload
@@ -207,5 +210,7 @@ class AlibabaCloudAsrRecognizer(private val config: AlibabaCloudAsrBackend) :
     private companion object {
         /** 阿里云成功状态码。 */
         internal const val OK = 20000000
+        /** 进程级 Token 缓存（按 accessKeyId 索引），跨会话复用直至过期。 */
+        private val tokenCache = ConcurrentHashMap<String, AlibabaCreateToken.TokenResult>()
     }
 }

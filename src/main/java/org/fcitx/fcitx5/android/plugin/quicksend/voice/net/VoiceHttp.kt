@@ -16,15 +16,20 @@ import java.util.concurrent.TimeUnit
  */
 /** 把代理配置应用到 OkHttp Builder（HTTP / SOCKS5，含可选鉴权）。模型下载与远端识别器复用。 */
 fun OkHttpClient.Builder.applyProxy(proxy: ProxyConfig): OkHttpClient.Builder {
-    if (proxy.enabled && proxy.host.isNotBlank()) {
+    if (proxy.enabled && proxy.host.isNotBlank() && proxy.port in 1..65535) {
         val type = if (proxy.type == ProxyType.SOCKS) Proxy.Type.SOCKS else Proxy.Type.HTTP
         proxy(Proxy(type, InetSocketAddress(proxy.host, proxy.port)))
-        if (proxy.user.isNotBlank()) {
+        if (proxy.type == ProxyType.HTTP && proxy.user.isNotBlank()) {
             val credential = Credentials.basic(proxy.user, proxy.pass)
             proxyAuthenticator { _, response ->
-                response.request.newBuilder()
-                    .header("Proxy-Authorization", credential)
-                    .build()
+                // 避免代理凭据错误时在 407 响应上无限重试
+                if (response.request.header("Proxy-Authorization") == credential) {
+                    null
+                } else {
+                    response.request.newBuilder()
+                        .header("Proxy-Authorization", credential)
+                        .build()
+                }
             }
         }
     }
@@ -33,8 +38,13 @@ fun OkHttpClient.Builder.applyProxy(proxy: ProxyConfig): OkHttpClient.Builder {
 
 object VoiceHttp {
 
+    /** 进程级共享基础客户端，所有派生的 client 复用同一连接池与调度线程池。 */
+    private val baseClient: OkHttpClient = OkHttpClient.Builder().build()
+
+    fun baseBuilder(): OkHttpClient.Builder = baseClient.newBuilder()
+
     fun client(proxy: ProxyConfig): OkHttpClient =
-        OkHttpClient.Builder()
+        baseBuilder()
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(120, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)

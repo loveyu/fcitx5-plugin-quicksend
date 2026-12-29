@@ -24,6 +24,8 @@ object OverlayRestarter {
         if (!Settings.canDrawOverlays(context)) return
         runCatching {
             context.startService(Intent(context, QuickSendOverlayService::class.java))
+        }.onFailure { e ->
+            AppLog.w("OverlayRestarter", "Failed to auto-start QuickSendOverlayService: ${e.message}")
         }
     }
 }

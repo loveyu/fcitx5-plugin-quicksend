@@ -77,23 +77,23 @@ object VoiceModelManager {
         )
         job = scope.launch {
             _state.value = DownloadState.Downloading(0)
-            runCatching {
+            try {
                 if (baseUrl.endsWith(".tar.bz2", ignoreCase = true)) {
                     downloadAndExtractTarBz2(context, baseUrl, names, proxy)
                 } else {
                     downloadIndividualFiles(context, baseUrl.trimEnd('/'), names, proxy)
                 }
+                val ready = isReady(context, names)
+                _state.value = if (ready) DownloadState.Ready
+                else DownloadState.Failed("Model files incomplete after download")
+                VoiceLog.i(TAG, "download finished, ready=$ready")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                if (_state.value is DownloadState.Downloading) _state.value = DownloadState.Idle
+                throw e
+            } catch (t: Throwable) {
+                VoiceLog.e(TAG, "download failed: ${t.message}", t)
+                _state.value = DownloadState.Failed(t.message ?: t.javaClass.simpleName)
             }
-                .onSuccess {
-                    val ready = isReady(context, names)
-                    _state.value = if (ready) DownloadState.Ready
-                    else DownloadState.Failed("Model files incomplete after download")
-                    VoiceLog.i(TAG, "download finished, ready=$ready")
-                }
-                .onFailure {
-                    VoiceLog.e(TAG, "download failed: ${it.message}", it)
-                    _state.value = DownloadState.Failed(it.message ?: it.javaClass.simpleName)
-                }
         }
     }
 
@@ -107,7 +107,8 @@ object VoiceModelManager {
         job?.cancel()
         job = null
         val dir = modelDir(context)
-        (names.all() + names.all().map { "$it.part" }).forEach { runCatching { File(dir, it).delete() } }
+        (names.all() + names.all().map { "$it.part" } + listOf("model.tar.bz2.part"))
+            .forEach { runCatching { File(dir, it).delete() } }
         _state.value = DownloadState.Idle
     }
 
@@ -127,15 +128,19 @@ object VoiceModelManager {
         val dir = modelDir(context)
         dir.mkdirs()
         val client = VoiceHttp.client(proxy)
-        val total = contentLength(client, url).coerceAtLeast(1L)
+        val total = contentLength(client, url)
         VoiceLog.i(TAG, "download tar.bz2: $url, total≈$total bytes → ${dir.absolutePath}")
 
         val tmp = File(dir, "model.tar.bz2.part")
         var downloaded = 0L
         streamToFile(client, url, tmp) { delta ->
             downloaded += delta
-            val pct = (downloaded * 100 / total).toInt().coerceIn(0, 100)
-            _state.value = DownloadState.Downloading(pct, "下载中 $pct%")
+            if (total > 0L) {
+                val pct = (downloaded * 100 / total).toInt().coerceIn(0, 100)
+                _state.value = DownloadState.Downloading(pct, "下载中 $pct%")
+            } else {
+                _state.value = DownloadState.Downloading(-1, "下载中 ${downloaded / 1024} KB")
+            }
         }
         VoiceLog.i(TAG, "download done (${tmp.length()} bytes), extracting...")
         _state.value = DownloadState.Downloading(-1, "解压中…")
@@ -148,31 +153,55 @@ object VoiceModelManager {
         }
     }
 
-    /** 解压 .tar.bz2 → [destDir]，跳过顶层目录名，仅提取 [names.all()] 中的文件。 */
-    private fun extractTarBz2(archive: File, destDir: File, names: SherpaModelNames) {
-        val wanted = names.all().toSet()
-        var found = 0
-        BZip2CompressorInputStream(BufferedInputStream(archive.inputStream())).use { bzIn ->
-            TarArchiveInputStream(bzIn).use { tarIn ->
-                while (true) {
-                    val entry: TarArchiveEntry = tarIn.nextEntry ?: break
-                    if (entry.isDirectory) continue
-                    val name = File(entry.name).name
-                    if (name !in wanted) continue
-                    // 跳过顶层目录：entry.name 形如 "sherpa-onnx-.../encoder.int8.onnx"
-                    val target = File(destDir, name)
-                    target.outputStream().use { out ->
-                        tarIn.copyTo(out)
+    /** 解压 .tar.bz2 → [destDir]，仅提取 [names.all()] 中安全文件名，写入 .part 后整组原子替换。 */
+    private suspend fun extractTarBz2(archive: File, destDir: File, names: SherpaModelNames) =
+        withContext(Dispatchers.IO) {
+            val wanted = names.all().map { SherpaModelNames.sanitizeFileName(it, it) }.toSet()
+            val maxTotalBytes = 1024L * 1024 * 1024 // 1 GB 上限防解压炸弹
+            var totalBytes = 0L
+            val staged = HashMap<String, File>()
+            try {
+                BZip2CompressorInputStream(BufferedInputStream(archive.inputStream())).use { bzIn ->
+                    TarArchiveInputStream(bzIn).use { tarIn ->
+                        while (true) {
+                            ensureActive()
+                            val entry: TarArchiveEntry = tarIn.nextEntry ?: break
+                            if (entry.isDirectory) continue
+                            val name = File(entry.name).name
+                            if (name !in wanted) continue
+                            val part = File(destDir, "$name.part")
+                            part.outputStream().buffered().use { out ->
+                                val buf = ByteArray(64 * 1024)
+                                while (true) {
+                                    ensureActive()
+                                    val n = tarIn.read(buf)
+                                    if (n <= 0) break
+                                    totalBytes += n
+                                    if (totalBytes > maxTotalBytes) {
+                                        throw IOException("Archive exceeds maximum allowed uncompressed size")
+                                    }
+                                    out.write(buf, 0, n)
+                                }
+                            }
+                            staged[name] = part
+                            VoiceLog.d(TAG, "staged: $name (${part.length()} bytes)")
+                        }
                     }
-                    found++
-                    VoiceLog.d(TAG, "extracted: $name → ${target.absolutePath} (${target.length()} bytes)")
                 }
+                if (staged.size < wanted.size) {
+                    throw IOException("Archive missing files: expected $wanted, found ${staged.keys}")
+                }
+                for ((name, part) in staged) {
+                    val target = File(destDir, name)
+                    if (target.exists()) target.delete()
+                    if (!part.renameTo(target)) {
+                        throw IOException("Failed to finalize $name")
+                    }
+                }
+            } finally {
+                staged.values.forEach { if (it.exists()) runCatching { it.delete() } }
             }
         }
-        if (found < wanted.size) {
-            throw IOException("Archive missing files: expected $wanted, found $found")
-        }
-    }
 
     private suspend fun downloadIndividualFiles(
         context: Context,
@@ -183,19 +212,24 @@ object VoiceModelManager {
         val dir = modelDir(context)
         dir.mkdirs()
         val client = VoiceHttp.client(proxy)
-        val total = names.all().sumOf { contentLength(client, "$baseUrl/$it") }.coerceAtLeast(1L)
+        val total = names.all().sumOf { contentLength(client, "$baseUrl/$it") }
         VoiceLog.i(TAG, "download: ${names.all().size} files, total≈$total bytes → ${dir.absolutePath}")
         var downloaded = 0L
         val count = names.all().size
-        for ((i, name) in names.all().withIndex()) {
+        for ((i, rawName) in names.all().withIndex()) {
             ensureActive()
+            val name = SherpaModelNames.sanitizeFileName(rawName, rawName)
             val target = File(dir, name)
             val part = File(dir, "$name.part")
             VoiceLog.d(TAG, "download file: $name")
             streamToFile(client, "$baseUrl/$name", part) { delta ->
                 downloaded += delta
-                val pct = (downloaded * 100 / total).toInt().coerceIn(0, 100)
-                _state.value = DownloadState.Downloading(pct, "下载中 ($pct%) · $name · ${i + 1}/$count")
+                if (total > 0L) {
+                    val pct = (downloaded * 100 / total).toInt().coerceIn(0, 100)
+                    _state.value = DownloadState.Downloading(pct, "下载中 ($pct%) · $name · ${i + 1}/$count")
+                } else {
+                    _state.value = DownloadState.Downloading(-1, "下载中 · $name · ${i + 1}/$count")
+                }
             }
             if (target.exists()) target.delete()
             if (!part.renameTo(target)) {

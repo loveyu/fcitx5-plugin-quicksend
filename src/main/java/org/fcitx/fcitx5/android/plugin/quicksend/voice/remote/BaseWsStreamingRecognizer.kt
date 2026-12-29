@@ -10,10 +10,12 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -26,9 +28,11 @@ import org.fcitx.fcitx5.android.plugin.quicksend.voice.RemoteAsrException
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.SpeechRecognizer
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.VoiceLog
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.net.ProxyConfig
+import org.fcitx.fcitx5.android.plugin.quicksend.voice.net.VoiceHttp
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.net.applyProxy
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 「WebSocket + 16k PCM16 直采 + 单 native 线程」流式识别器基类。把跨后端公共的录音/线程/收尾/
@@ -48,7 +52,7 @@ abstract class BaseWsStreamingRecognizer(
     protected val sampleRate = 16000
     protected val eventChannel = Channel<RecognitionEvent>(Channel.BUFFERED)
     private val proxyConfig = ProxyConfig.fromUri(proxyUri)
-    protected val client: OkHttpClient = OkHttpClient.Builder()
+    protected val client: OkHttpClient = VoiceHttp.baseBuilder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
@@ -71,20 +75,21 @@ abstract class BaseWsStreamingRecognizer(
     protected val stableText = StringBuilder()
     @Volatile private var ws: WebSocket? = null
     @Volatile private var record: AudioRecord? = null
+    private val finalEmitted = AtomicBoolean(false)
 
-    private lateinit var wsReady: CompletableDeferred<Boolean>
-    private lateinit var wsListening: CompletableDeferred<Boolean>
-    private lateinit var finalResult: CompletableDeferred<RecognitionEvent>
+    private var wsReady: CompletableDeferred<Boolean> = CompletableDeferred()
+    private var wsListening: CompletableDeferred<Boolean> = CompletableDeferred()
+    private var finalResult: CompletableDeferred<RecognitionEvent> = CompletableDeferred()
 
     protected abstract val tag: String
 
     /** 是否需要等待服务端「listening」态（streaming-asr-server 需要；腾讯首个 code:0 即就绪，不需要）。 */
     protected open val requiresListeningState: Boolean = true
 
-    /** 构造握手 Request（含鉴权/签名，由子类拼装）。 */
-    protected abstract fun buildRequest(): Request
+    /** 构造握手 Request（含鉴权/签名，由子类拼装；允许 suspend 以支持异步取 Token）。 */
+    protected abstract suspend fun buildRequest(): Request
 
-    /** WebSocket 连接后立即发送的起始帧（如 {"type":"start"}），在 [wsReady] 等待前发出。 */
+    /** WebSocket 连接建立（onOpen）后发送的起始帧（如 {"type":"start"}）。 */
     protected open fun sendStart(webSocket: WebSocket) {}
 
     /** stop() 时发送的结束帧（如 {"type":"finish"}/{"type":"end"}）。 */
@@ -99,8 +104,8 @@ abstract class BaseWsStreamingRecognizer(
         return m.contains("idle") || m.contains("timeout")
     }
 
-    /** 把 WS 升级失败归类为 [ErrorKind]（HTTP 码 / 服务端 JSON code）。 */
-    protected abstract fun classifyFailure(t: Throwable, response: Response?): ErrorKind
+    /** 把 WS 升级失败归类为 [ErrorKind]（HTTP 码与仅读取一次的响应体）。 */
+    protected abstract fun classifyFailure(t: Throwable, code: Int, body: String?): ErrorKind
 
     /**
      * 服务端主动关闭 WebSocket 连接的回调。默认无操作。
@@ -112,13 +117,20 @@ abstract class BaseWsStreamingRecognizer(
     private inner class WsHandler : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
             VoiceLog.i(tag, "ws opened (${response.code})")
+            try {
+                sendStart(webSocket)
+            } catch (t: Throwable) {
+                VoiceLog.e(tag, "sendStart failed", t)
+                failSession(t, ErrorKind.Generic)
+                runCatching { webSocket.close(1000, "start failed") }
+            }
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
             try {
                 handleMessage(webSocket, JSONObject(text))
             } catch (e: Throwable) {
-                VoiceLog.w(tag, "bad ws message: $text", e)
+                VoiceLog.w(tag, "bad ws message: ${text.take(200)}", e)
             }
         }
 
@@ -132,6 +144,9 @@ abstract class BaseWsStreamingRecognizer(
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            val code = response?.code ?: 0
+            // 始终关闭并只读取一次 response.body，避免重复读抛 IllegalStateException("closed") 或连接泄漏
+            val body = response?.use { resp -> runCatching { resp.body?.string() }.getOrNull() }
             // 若已通过消息收到明确错误/最终结果（finalResult 已完成），此处只是连接随后关闭
             // （如服务端下发错误码后断开），不再以 Generic 覆盖先前更准确的分类
             // （例如腾讯 4004 已判为 RemoteAuth，随后的 EOF 不应再降级为 Generic）。
@@ -141,11 +156,9 @@ abstract class BaseWsStreamingRecognizer(
             }
             // WS 升级失败时 OkHttp 在 response 里携带 HTTP 状态码与体，据此区分鉴权/满载，
             // 不再一律静默回退本地；其它（TCP 不通等 response==null）→ Generic → 回退本地。
-            val kind = classifyFailure(t, response)
+            val kind = classifyFailure(t, code, body)
             val detail = buildString {
-                val code = response?.code ?: 0
                 if (code != 0) append(" | HTTP ").append(code)
-                val body = runCatching { response?.body?.string() }.getOrNull()
                 if (!body.isNullOrEmpty()) append(" | body=").append(body.take(200))
             }
             VoiceLog.e(tag, "ws failure: ${t.javaClass.simpleName}: ${t.message}$detail", t)
@@ -172,9 +185,13 @@ abstract class BaseWsStreamingRecognizer(
         if (!wsListening.isCompleted) wsListening.complete(true)
     }
 
-    /** 子类收到最终结果时调用。 */
+    /** 子类收到最终结果或本地触发结束时调用，保证整次会话至多下发一次 Final。 */
     protected fun markFinal(event: RecognitionEvent) {
+        running = false
         if (!finalResult.isCompleted) finalResult.complete(event)
+        if (event is RecognitionEvent.Final && finalEmitted.compareAndSet(false, true)) {
+            eventChannel.trySend(event)
+        }
     }
 
     /**
@@ -183,9 +200,12 @@ abstract class BaseWsStreamingRecognizer(
      * 稳态句只更新展示、不提交，等会话结束（[markFinal]）一次性提交。
      */
     protected fun appendStable(text: String): String {
-        if (text.isNotEmpty()) stableText.append(text)
-        lastPartialText = stableText.toString()
-        return lastPartialText
+        val snapshot = synchronized(stableText) {
+            if (text.isNotEmpty()) stableText.append(text)
+            stableText.toString()
+        }
+        lastPartialText = snapshot
+        return snapshot
     }
 
     /**
@@ -193,8 +213,9 @@ abstract class BaseWsStreamingRecognizer(
      * 返回该全量文本供下发 Partial。
      */
     protected fun setPartial(text: String): String {
-        lastPartialText = stableText.toString() + text
-        return lastPartialText
+        val snapshot = synchronized(stableText) { stableText.toString() + text }
+        lastPartialText = snapshot
+        return snapshot
     }
 
     /**
@@ -203,6 +224,7 @@ abstract class BaseWsStreamingRecognizer(
      * start() 会卡在 wsReady.await()），并下发错误事件。之后连接关闭触发的 onFailure 会被忽略。
      */
     protected fun failSession(throwable: Throwable, kind: ErrorKind) {
+        running = false
         val ex = (throwable as? RemoteAsrException)
             ?: RemoteAsrException("remote ASR ${kind.name.lowercase()}: ${throwable.message}", kind, throwable)
         if (!wsReady.isCompleted) wsReady.completeExceptionally(ex)
@@ -219,25 +241,41 @@ abstract class BaseWsStreamingRecognizer(
         wsReady = CompletableDeferred()
         wsListening = CompletableDeferred()
         finalResult = CompletableDeferred()
+        finalEmitted.set(false)
         running = true
-        paused = false
         lastPartialText = ""
-        stableText.setLength(0)
+        synchronized(stableText) { stableText.setLength(0) }
 
-        val freshWs = client.newWebSocket(buildRequest(), WsHandler())
+        val request = buildRequest()
+        val freshWs = client.newWebSocket(request, WsHandler())
         ws = freshWs
 
-        sendStart(freshWs)
-
-        if (!wsReady.await()) {
-            throw IllegalStateException("WebSocket handshake failed")
-        }
-        VoiceLog.i(tag, "ws ready")
-
-        if (requiresListeningState) {
-            if (!wsListening.await()) {
-                throw IllegalStateException("Server did not enter listening state")
+        try {
+            val ready = try {
+                withTimeout(HANDSHAKE_TIMEOUT_MS) { wsReady.await() }
+            } catch (t: TimeoutCancellationException) {
+                throw RemoteAsrException("WebSocket handshake timeout", ErrorKind.Generic, t)
             }
+            if (!ready) {
+                throw IllegalStateException("WebSocket handshake failed")
+            }
+            VoiceLog.i(tag, "ws ready")
+
+            if (requiresListeningState) {
+                val listening = try {
+                    withTimeout(HANDSHAKE_TIMEOUT_MS) { wsListening.await() }
+                } catch (t: TimeoutCancellationException) {
+                    throw RemoteAsrException("Server listening state timeout", ErrorKind.Generic, t)
+                }
+                if (!listening) {
+                    throw IllegalStateException("Server did not enter listening state")
+                }
+            }
+        } catch (t: Throwable) {
+            running = false
+            runCatching { freshWs.close(1000, "handshake failed") }
+            if (ws === freshWs) ws = null
+            throw t
         }
         VoiceLog.i(tag, "ws listening, starting recording")
 
@@ -255,8 +293,8 @@ abstract class BaseWsStreamingRecognizer(
                 runCatching { ar.release() }
                 throw IllegalStateException("AudioRecord init failed")
             }
-            ar.startRecording()
             record = ar
+            ar.startRecording()
 
             val chunkSamples = sampleRate / 10 // 100ms
             val buf = ShortArray(chunkSamples)
@@ -268,7 +306,8 @@ abstract class BaseWsStreamingRecognizer(
                 }
                 if (ar.recordingState != AudioRecord.RECORDSTATE_RECORDING) ar.startRecording()
                 val n = ar.read(buf, 0, chunkSamples)
-                if (n <= 0) continue
+                if (n < 0) throw IllegalStateException("AudioRecord.read failed: $n")
+                if (n == 0) continue
                 val pcmBytes = shortArrayToBytes(buf, n)
                 val sent = webSocket.send(pcmBytes.toByteString())
                 if (!sent) {
@@ -278,6 +317,8 @@ abstract class BaseWsStreamingRecognizer(
                 }
             }
             runCatching { ar.stop() }
+        } catch (_: InterruptedException) {
+            // 释放/关闭主动中断暂停等待，正常退出
         } catch (e: Throwable) {
             VoiceLog.e(tag, "recording loop error", e)
             eventChannel.trySend(RecognitionEvent.Error(e))
@@ -288,34 +329,40 @@ abstract class BaseWsStreamingRecognizer(
     }
 
     override suspend fun stop() {
-        if (!started) return
+        if (!started) {
+            // 未完成 start 就被请求停止时，确保上层收到空 Final 不卡在 Finishing
+            markFinal(RecognitionEvent.Final(lastPartialText))
+            lastPartialText = ""
+            return
+        }
         VoiceLog.i(tag, "stop: finishing")
         running = false
+        nativeThread?.interrupt()
         awaitNativeThread()
         nativeThread = null
 
         val w = ws
+        ws = null
+        val finalText = lastPartialText
+        lastPartialText = ""
         if (w != null) {
-            sendFinish(w)
-            // 不再等待服务端 final——立即以已累积的 lastPartialText 提交，
-            // 让 UI 快速关闭。服务端的 TranscriptionComplete 等收尾消息在后台处理。
-            val finalText = lastPartialText
-            lastPartialText = ""
-            if (finalText.isNotEmpty()) {
-                eventChannel.trySend(RecognitionEvent.Final(finalText))
-            }
-            w.close(1000, "done")
+            runCatching { sendFinish(w) }
+            runCatching { w.close(1000, "done") }
         }
+        // 无论是否已收到部分文本，都必须经 markFinal 发出一次 Final，避免空文本时 UI 永久卡在提交中
+        markFinal(RecognitionEvent.Final(finalText))
         started = false
     }
 
     override suspend fun cancel() {
-        if (!started) return
         VoiceLog.i(tag, "cancel")
         running = false
+        nativeThread?.interrupt()
         awaitNativeThread()
         nativeThread = null
-        runCatching { ws?.close(1000, "cancelled") }
+        val w = ws
+        ws = null
+        runCatching { w?.close(1000, "cancelled") }
         started = false
     }
 
@@ -330,13 +377,13 @@ abstract class BaseWsStreamingRecognizer(
     }
 
     override fun pauseRecording() {
-        if (!started || paused) return
+        if (paused) return
         VoiceLog.i(tag, "pauseRecording")
         paused = true
     }
 
     override fun resumeRecording() {
-        if (!started || !paused) return
+        if (!paused) return
         VoiceLog.i(tag, "resumeRecording")
         paused = false
     }
@@ -344,9 +391,12 @@ abstract class BaseWsStreamingRecognizer(
     override fun releaseNow() {
         VoiceLog.i(tag, "releaseNow")
         running = false
-        nativeThread?.let { runCatching { it.join(2_000) } }
+        // releaseNow 可能在主线程调用，禁止 join 阻塞 UI；置标志 + 中断让录音线程自行回收 AudioRecord
+        nativeThread?.interrupt()
         nativeThread = null
-        runCatching { ws?.close(1000, "released") }
+        val w = ws
+        ws = null
+        runCatching { w?.close(1000, "released") }
         runCatching { eventChannel.close() }
     }
 
@@ -375,5 +425,7 @@ abstract class BaseWsStreamingRecognizer(
         return bytes
     }
 
-    private companion object
+    private companion object {
+        private const val HANDSHAKE_TIMEOUT_MS = 10_000L
+    }
 }

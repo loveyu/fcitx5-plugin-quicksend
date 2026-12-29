@@ -110,17 +110,19 @@ object NativeLibManager {
         )
         job = scope.launch {
             _state.value = DownloadState.Downloading(0)
-            runCatching { downloadAndExtract(context, effective, proxy) }
-                .onSuccess {
-                    val ready = isReady(context)
-                    _state.value = if (ready) DownloadState.Ready
-                    else DownloadState.Failed("Native libs incomplete after download")
-                    VoiceLog.i(TAG, "download finished, ready=$ready")
-                }
-                .onFailure {
-                    VoiceLog.e(TAG, "download failed: ${it.message}", it)
-                    _state.value = DownloadState.Failed(it.message ?: it.javaClass.simpleName)
-                }
+            try {
+                downloadAndExtract(context, effective, proxy)
+                val ready = isReady(context)
+                _state.value = if (ready) DownloadState.Ready
+                else DownloadState.Failed("Native libs incomplete after download")
+                VoiceLog.i(TAG, "download finished, ready=$ready")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                if (_state.value is DownloadState.Downloading) _state.value = DownloadState.Idle
+                throw e
+            } catch (t: Throwable) {
+                VoiceLog.e(TAG, "download failed: ${t.message}", t)
+                _state.value = DownloadState.Failed(t.message ?: t.javaClass.simpleName)
+            }
         }
     }
 
@@ -150,7 +152,7 @@ object NativeLibManager {
         val dir = libDir(context)
         dir.mkdirs()
         val client = VoiceHttp.client(proxy)
-        val total = contentLength(client, url).coerceAtLeast(1L)
+        val total = contentLength(client, url)
         VoiceLog.i(TAG, "download zip: $url, total≈$total bytes → ${dir.absolutePath}")
 
         val tmp = File(context.cacheDir, "native_lib_${System.currentTimeMillis()}.zip")
@@ -158,48 +160,118 @@ object NativeLibManager {
         try {
             streamToFile(client, url, tmp) { delta ->
                 downloaded += delta
-                val pct = (downloaded * 100 / total).toInt().coerceIn(0, 100)
-                _state.value = DownloadState.Downloading(pct, "下载中 $pct%")
+                if (total > 0L) {
+                    val pct = (downloaded * 100 / total).toInt().coerceIn(0, 100)
+                    _state.value = DownloadState.Downloading(pct, "下载中 $pct%")
+                } else {
+                    _state.value = DownloadState.Downloading(-1, "下载中 ${downloaded / 1024} KB")
+                }
             }
             VoiceLog.i(TAG, "download done (${tmp.length()} bytes), extracting...")
             _state.value = DownloadState.Downloading(-1, "解压中…")
-            extractZip(tmp, dir)
-            markerFile(context).writeText(url)
+            val contentDigest = extractZipAtomically(tmp, dir)
+            markerFile(context).writeText("$url|$contentDigest")
         } finally {
             runCatching { tmp.delete() }
         }
     }
 
-    /** 解压 zip 中所有 .so（取 basename）到 [destDir]，要求 4 个预期 .so 齐全。临时文件 + 原子重命名。 */
-    private fun extractZip(zip: File, destDir: File) {
-        val names = HashSet<String>()
-        ZipInputStream(zip.inputStream().buffered()).use { zis ->
-            while (true) {
-                val entry = zis.nextEntry ?: break
-                if (entry.isDirectory) continue
-                if (!entry.name.endsWith(".so", ignoreCase = true)) continue
-                val base = File(entry.name).name
-                names.add(base)
-                val target = File(destDir, base)
-                val part = File(destDir, "$base.part")
-                part.outputStream().buffered().use { out ->
+    /**
+     * 先解压到独立 staging 目录：严格校验白名单 [EXPECTED_LIBS]、总大小上限、ELF/ABI 头，
+     * 并对每个 `.so` 设只读（Android 14+ SAFER_DYNAMIC_CODE_LOADING），4 件齐全后再整组替换。
+     */
+    private suspend fun extractZipAtomically(zip: File, destDir: File): String = withContext(Dispatchers.IO) {
+        val staging = File(destDir, ".staging_${System.currentTimeMillis()}").apply { mkdirs() }
+        val expectedSet = EXPECTED_LIBS.toSet()
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        var totalBytes = 0L
+        val maxTotalBytes = 256L * 1024 * 1024
+        val extracted = HashMap<String, File>()
+        try {
+            ZipInputStream(zip.inputStream().buffered()).use { zis ->
+                while (true) {
+                    ensureActive()
+                    val entry = zis.nextEntry ?: break
+                    if (entry.isDirectory) continue
+                    val base = File(entry.name).name
+                    if (base !in expectedSet) continue
+                    val outFile = File(staging, base)
+                    outFile.outputStream().buffered().use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            ensureActive()
+                            val n = zis.read(buf)
+                            if (n <= 0) break
+                            totalBytes += n
+                            if (totalBytes > maxTotalBytes) {
+                                throw IOException("Native lib archive exceeds max allowed size")
+                            }
+                            out.write(buf, 0, n)
+                        }
+                    }
+                    verifyElfMatchesAbi(outFile, deviceAbi)
+                    outFile.setWritable(false, false)
+                    extracted[base] = outFile
+                    VoiceLog.d(TAG, "staged: $base (${outFile.length()} bytes)")
+                }
+            }
+            val missing = EXPECTED_LIBS.filter { it !in extracted }
+            if (missing.isNotEmpty()) {
+                throw IOException("zip missing native libs: $missing, got=${extracted.keys}")
+            }
+            for (name in EXPECTED_LIBS) {
+                extracted.getValue(name).inputStream().buffered().use { ins ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
-                        val n = zis.read(buf)
+                        val n = ins.read(buf)
                         if (n <= 0) break
-                        out.write(buf, 0, n)
+                        digest.update(buf, 0, n)
                     }
                 }
-                if (target.exists()) target.delete()
-                if (!part.renameTo(target)) {
-                    throw IOException("Failed to finalize $base")
-                }
-                VoiceLog.d(TAG, "extracted: $base (${target.length()} bytes)")
             }
+            for (name in EXPECTED_LIBS) {
+                val src = extracted.getValue(name)
+                val target = File(destDir, name)
+                if (target.exists()) target.delete()
+                if (!src.renameTo(target)) {
+                    throw IOException("Failed to finalize $name")
+                }
+                target.setWritable(false, false)
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        } finally {
+            runCatching { staging.deleteRecursively() }
         }
-        val missing = EXPECTED_LIBS.filter { it !in names }
-        if (missing.isNotEmpty()) {
-            throw IOException("zip missing native libs: $missing, got=$names")
+    }
+
+    internal fun verifyElfMatchesAbi(file: File, abi: String) {
+        val header = ByteArray(20)
+        val read = file.inputStream().use { it.read(header) }
+        if (read < 20 || header[0] != 0x7f.toByte() || header[1] != 'E'.code.toByte() ||
+            header[2] != 'L'.code.toByte() || header[3] != 'F'.code.toByte()
+        ) {
+            throw IOException("${file.name} is not a valid ELF file")
+        }
+        val isLittleEndian = header[5].toInt() == 1
+        fun readU16(off: Int): Int = if (isLittleEndian) {
+            (header[off].toInt() and 0xff) or ((header[off + 1].toInt() and 0xff) shl 8)
+        } else {
+            ((header[off].toInt() and 0xff) shl 8) or (header[off + 1].toInt() and 0xff)
+        }
+        val eType = readU16(16)
+        val eMachine = readU16(18)
+        if (eType != 3) {
+            throw IOException("${file.name} is not a shared library (e_type=$eType)")
+        }
+        val expectedMachine = when (abi) {
+            "arm64-v8a" -> 183
+            "armeabi-v7a" -> 40
+            "x86_64" -> 62
+            "x86" -> 3
+            else -> null
+        }
+        if (expectedMachine != null && eMachine != expectedMachine) {
+            throw IOException("${file.name} ABI mismatch: expected $abi (machine=$expectedMachine), got $eMachine")
         }
     }
 
@@ -216,7 +288,7 @@ object NativeLibManager {
                 loaded = NativeLibLoader.loadedVersion(),
                 downloaded = version
             )
-            else -> LoadResult.Failed("Native lib load failed (see log)")
+            else -> LoadResult.Failed(NativeLibLoader.lastError ?: "Native lib load failed (see log)")
         }
     }
 

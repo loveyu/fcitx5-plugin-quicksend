@@ -77,6 +77,7 @@
     <string name="voice_param_title_provider">推理后端</string>
     <string name="voice_param_desc_provider">cpu 通用兼容性最好；xnnpack 在部分 SoC 上更快但可能不稳定。</string>
     <string name="voice_need_record_permission">需要录音权限，点击前往设置授权</string>
+    <string name="voice_need_overlay_permission">需要悬浮窗权限，请在系统设置中开启</string>
     <string name="voice_model_not_ready">模型未下载，点击前往设置下载</string>
     <string name="voice_listening">正在聆听…</string>
     <string name="voice_initializing">正在初始化…</string>

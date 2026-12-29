@@ -4,12 +4,14 @@ on:
   push:
     branches: [main, dev]
     tags: ['v*']
+  pull_request:
+    branches: [main, dev]
 
 jobs:
   debug:
     name: Debug Build
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
     permissions:
       contents: read
 
@@ -41,6 +43,9 @@ jobs:
         with:
           path: libs
           key: sherpa-aar-${{ steps.sherpaver.outputs.v }}
+
+      - name: Run Unit Tests
+        run: ./gradlew testDebugUnitTest
 
       - name: Build Debug APK
         run: ./gradlew assembleDebug
@@ -80,6 +85,10 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "ERROR: KEYSTORE_BASE64 secret is empty" >&2
+            exit 1
+          fi
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
           echo "SIGNING_STORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
 
@@ -94,6 +103,9 @@ jobs:
         with:
           path: libs
           key: sherpa-aar-${{ steps.sherpaver.outputs.v }}
+
+      - name: Run Unit Tests
+        run: ./gradlew testDebugUnitTest
 
       - name: Build Release APK
         env:

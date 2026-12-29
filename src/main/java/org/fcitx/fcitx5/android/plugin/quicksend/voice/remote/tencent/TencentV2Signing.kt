@@ -45,13 +45,17 @@ internal object TencentV2Signing {
         return "$scheme$hostPath/$appId?$query&signature=${URLEncoder.encode(signature, "UTF-8")}"
     }
 
-    /** 拆出 (scheme, host/path)；未带 scheme 时默认 wss。 */
-    private fun splitScheme(baseUrl: String): Pair<String, String> = when {
-        baseUrl.startsWith("wss://") -> "wss://" to baseUrl.removePrefix("wss://")
-        baseUrl.startsWith("ws://") -> "ws://" to baseUrl.removePrefix("ws://")
-        baseUrl.startsWith("https://") -> "https://" to baseUrl.removePrefix("https://")
-        baseUrl.startsWith("http://") -> "http://" to baseUrl.removePrefix("http://")
-        else -> "wss://" to baseUrl
+    /** 拆出 (scheme, host/path)，并移除路径尾部多余的斜杠；未带 scheme 时默认 wss。 */
+    private fun splitScheme(baseUrl: String): Pair<String, String> {
+        val trimmed = baseUrl.trim()
+        val (scheme, rest) = when {
+            trimmed.startsWith("wss://") -> "wss://" to trimmed.removePrefix("wss://")
+            trimmed.startsWith("ws://") -> "ws://" to trimmed.removePrefix("ws://")
+            trimmed.startsWith("https://") -> "https://" to trimmed.removePrefix("https://")
+            trimmed.startsWith("http://") -> "http://" to trimmed.removePrefix("http://")
+            else -> "wss://" to trimmed
+        }
+        return scheme to rest.trimEnd('/')
     }
 
     private fun hostPathOf(baseUrl: String): String = splitScheme(baseUrl).second

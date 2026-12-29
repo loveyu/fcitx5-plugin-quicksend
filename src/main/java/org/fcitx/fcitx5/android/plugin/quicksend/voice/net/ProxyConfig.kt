@@ -25,6 +25,9 @@ data class ProxyConfig(
     companion object {
         val NONE = ProxyConfig()
 
+        /** 校验代理 URI：空串视为合法（不使用代理），非空则必须能解析为有效代理。 */
+        fun isValidUriOrEmpty(uri: String): Boolean = uri.isBlank() || fromUri(uri).enabled
+
         /** 解析代理 URI；为空或非法返回 [NONE]。 */
         fun fromUri(uri: String): ProxyConfig {
             val s = uri.trim()
@@ -32,12 +35,18 @@ data class ProxyConfig(
             return try {
                 val u = URI(s)
                 val scheme = u.scheme?.lowercase().orEmpty()
-                if (scheme.isEmpty()) return NONE
-                val type = if (scheme.startsWith("socks")) ProxyType.SOCKS else ProxyType.HTTP
+                val type = when (scheme) {
+                    "http", "https" -> ProxyType.HTTP
+                    "socks", "socks4", "socks5" -> ProxyType.SOCKS
+                    else -> return NONE
+                }
                 val host = u.host.orEmpty()
                 if (host.isEmpty()) return NONE
-                val port = u.port.takeIf { it > 0 }
-                    ?: if (type == ProxyType.SOCKS) 1080 else 8080
+                val port = when {
+                    u.port == -1 -> if (type == ProxyType.SOCKS) 1080 else 8080
+                    u.port in 1..65535 -> u.port
+                    else -> return NONE
+                }
                 val (user, pass) = u.userInfo?.let { info ->
                     val idx = info.indexOf(':')
                     if (idx >= 0) info.substring(0, idx) to info.substring(idx + 1)

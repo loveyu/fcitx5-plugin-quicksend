@@ -1,5 +1,7 @@
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.Properties
 
 plugins {
@@ -45,9 +47,23 @@ fun tagToVersionCode(tag: String): Int? {
     return 9_000_000 + major * 100_000 + minor * 1_000 + patch
 }
 
-// Sherpa-ONNX 官方 AAR 版本（构建期拉取，离线时手动放 libs/）。
+// Sherpa-ONNX 官方 AAR 版本与固定 SHA-256 校验摘要（构建期拉取，离线时手动放 libs/）。
 // 同时用于：默认 .so 下载地址与 CI 发布的 .so zip 命名。
 val sherpaAarVersion = "1.12.21"
+val sherpaAarSha256 = "4ce353cda9ab9e4c2e398dfd45aeb43cca1b5f97279051d354ebcdbd043e74ef"
+
+fun sha256Hex(file: File): String {
+    val md = MessageDigest.getInstance("SHA-256")
+    file.inputStream().use { input ->
+        val buf = ByteArray(64 * 1024)
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            md.update(buf, 0, n)
+        }
+    }
+    return md.digest().joinToString("") { "%02x".format(it) }
+}
 
 // 当前构建对应的 Git tag（带 v 前缀），用于生成默认 .so 下载地址（指向本版本的 GitHub Release 资产）。
 // CI release：PLUGIN_VERSION 环境变量 = github.ref_name（如 v0.9.5）；
@@ -108,16 +124,34 @@ android {
         }
     }
 
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+
     signingConfigs {
         create("release") {
-            val props = Properties()
-            rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { props.load(it) }
+            val localProps = Properties()
+            rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { localProps.load(it) }
+            val ksProps = Properties()
+            rootProject.file("keystore.properties").takeIf { it.exists() }?.inputStream()?.use { ksProps.load(it) }
 
-            storeFile = (System.getenv("SIGNING_STORE_FILE") ?: props.getProperty("signing.storeFile"))?.let { file(it) }
+            val storePath = System.getenv("SIGNING_STORE_FILE")?.takeIf { it.isNotBlank() }
+                ?: localProps.getProperty("signing.storeFile")?.takeIf { it.isNotBlank() }
+                ?: ksProps.getProperty("STORE_FILE")?.takeIf { it.isNotBlank() }
+            storeFile = storePath?.let { file(it) }
             storeType = "PKCS12"
-            storePassword = System.getenv("SIGNING_STORE_PASSWORD") ?: props.getProperty("signing.storePassword") ?: ""
-            keyAlias = System.getenv("SIGNING_KEY_ALIAS") ?: props.getProperty("signing.keyAlias") ?: "fcitx5-android-quicksend-plugin"
-            keyPassword = System.getenv("SIGNING_KEY_PASSWORD") ?: props.getProperty("signing.keyPassword") ?: storePassword
+            storePassword = System.getenv("SIGNING_STORE_PASSWORD")?.takeIf { it.isNotBlank() }
+                ?: localProps.getProperty("signing.storePassword")?.takeIf { it.isNotBlank() }
+                ?: ksProps.getProperty("STORE_PASSWORD")
+                ?: ""
+            keyAlias = System.getenv("SIGNING_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+                ?: localProps.getProperty("signing.keyAlias")?.takeIf { it.isNotBlank() }
+                ?: ksProps.getProperty("KEY_ALIAS")?.takeIf { it.isNotBlank() }
+                ?: "fcitx5-android-quicksend-plugin"
+            keyPassword = System.getenv("SIGNING_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+                ?: localProps.getProperty("signing.keyPassword")?.takeIf { it.isNotBlank() }
+                ?: ksProps.getProperty("KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+                ?: storePassword
         }
     }
 
@@ -194,16 +228,24 @@ dependencies {
 // HuggingFace 不通时为 gradle 设置代理（gradle.properties 的 https.proxyHost/Port）或改下面 URL 为镜像。
 val sherpaAarFile = file("libs/sherpa-onnx-$sherpaAarVersion.aar")
 tasks.register("downloadSherpaAar") {
-    description = "Download the official Sherpa-ONNX Android AAR into libs/"
+    description = "Download the official Sherpa-ONNX Android AAR into libs/ and verify SHA-256"
     outputs.file(sherpaAarFile)
     doLast {
-        if (sherpaAarFile.exists()) return@doLast
+        if (sherpaAarFile.exists()) {
+            val existingHash = sha256Hex(sherpaAarFile)
+            if (existingHash.equals(sherpaAarSha256, ignoreCase = true)) {
+                return@doLast
+            }
+            logger.warn("Existing Sherpa AAR SHA-256 mismatch ($existingHash != $sherpaAarSha256), re-downloading")
+            sherpaAarFile.delete()
+        }
         sherpaAarFile.parentFile.mkdirs()
         // CI 访问 huggingface.co 偶发超时，故多源 + 重试 + 兜底镜像
         val sources = listOf(
             "https://huggingface.co/csukuangfj/sherpa-onnx-libs/resolve/main/android/aar/sherpa-onnx-$sherpaAarVersion.aar",
             "https://hf-mirror.com/csukuangfj/sherpa-onnx-libs/resolve/main/android/aar/sherpa-onnx-$sherpaAarVersion.aar"
         )
+        val partFile = File(sherpaAarFile.parentFile, "${sherpaAarFile.name}.part")
         var lastError: Throwable? = null
         for (url in sources) {
             for (attempt in 1..3) {
@@ -215,22 +257,47 @@ tasks.register("downloadSherpaAar") {
                         instanceFollowRedirects = true
                     }
                     conn.connect()
+                    if (conn.responseCode !in 200..299) {
+                        throw RuntimeException("HTTP ${conn.responseCode} from $url")
+                    }
                     conn.inputStream.use { input ->
-                        sherpaAarFile.outputStream().use { output -> input.copyTo(output) }
+                        partFile.outputStream().use { output -> input.copyTo(output) }
                     }
-                    if (sherpaAarFile.length() > 1_000_000) {
-                        println("Sherpa AAR saved to ${sherpaAarFile.absolutePath} (${sherpaAarFile.length()} bytes)")
-                        return@doLast
+                    val actualHash = sha256Hex(partFile)
+                    if (!actualHash.equals(sherpaAarSha256, ignoreCase = true)) {
+                        partFile.delete()
+                        throw RuntimeException("Sherpa AAR SHA-256 mismatch: $actualHash != $sherpaAarSha256")
                     }
-                    sherpaAarFile.delete()
+                    if (!partFile.renameTo(sherpaAarFile)) {
+                        partFile.copyTo(sherpaAarFile, overwrite = true)
+                        partFile.delete()
+                    }
+                    println("Sherpa AAR saved to ${sherpaAarFile.absolutePath} (${sherpaAarFile.length()} bytes, sha256 ok)")
+                    return@doLast
                 } catch (e: Throwable) {
                     println("Attempt failed: ${e.message}")
-                    sherpaAarFile.delete()
+                    partFile.delete()
                     lastError = e
                 }
             }
         }
         throw lastError ?: RuntimeException("Failed to download Sherpa AAR")
+    }
+}
+
+// 执行 Release 打包任务时提前校验签名配置，避免缺密钥时产出无效包
+gradle.taskGraph.whenReady {
+    val wantsReleasePackage = allTasks.any {
+        it.name.contains("Release") && (it.name.startsWith("assemble") || it.name.startsWith("bundle") || it.name.startsWith("package"))
+    }
+    if (wantsReleasePackage) {
+        val releaseSigning = android.signingConfigs.getByName("release")
+        val ks = releaseSigning.storeFile
+        if (ks == null || !ks.isFile || releaseSigning.storePassword.isNullOrEmpty()) {
+            throw GradleException(
+                "Release 构建缺少签名配置：请配置 SIGNING_STORE_FILE / SIGNING_STORE_PASSWORD（或 local.properties / keystore.properties）"
+            )
+        }
     }
 }
 

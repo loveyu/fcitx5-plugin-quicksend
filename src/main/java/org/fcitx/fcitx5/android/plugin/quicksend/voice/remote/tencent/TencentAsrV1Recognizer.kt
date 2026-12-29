@@ -5,7 +5,6 @@
 package org.fcitx.fcitx5.android.plugin.quicksend.voice.remote.tencent
 
 import okhttp3.Request
-import okhttp3.Response
 import okhttp3.WebSocket
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.ErrorKind
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.RecognitionEvent
@@ -38,7 +37,7 @@ class TencentAsrV1Recognizer(private val config: TencentAsrV1Backend) :
 
     private val voiceId: String = UUID.randomUUID().toString().replace("-", "")
 
-    override fun buildRequest(): Request {
+    override suspend fun buildRequest(): Request {
         require(config.baseUrl.isNotBlank()) { "tencent baseUrl is empty" }
         val timestamp = System.currentTimeMillis() / 1000
         // 参与签名的参数（除 signature 外全部）。值用「原始值」拼签名串。
@@ -102,8 +101,7 @@ class TencentAsrV1Recognizer(private val config: TencentAsrV1Backend) :
     }
 
     /** WS 升级失败（多为签名错误返回 HTTP 401/403，或服务端 5xx）的分类。 */
-    override fun classifyFailure(t: Throwable, response: Response?): ErrorKind {
-        val code = response?.code ?: 0
+    override fun classifyFailure(t: Throwable, code: Int, body: String?): ErrorKind {
         return when {
             code == 401 || code == 403 -> ErrorKind.RemoteAuth
             code in 500..599 -> ErrorKind.RemoteOverload

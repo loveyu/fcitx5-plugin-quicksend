@@ -2,9 +2,9 @@
 
 # 生成 Android 签名密钥和 GitHub Secrets 所需信息的脚本
 
-set -e
+set -euo pipefail
 
-KEYSTORE_FILE="app/release.keystore"
+KEYSTORE_FILE="release.keystore"
 PROPERTIES_FILE="keystore.properties"
 
 echo "=== Android Release Keystore 生成工具 ==="
@@ -17,8 +17,8 @@ if ! command -v keytool &> /dev/null; then
 fi
 
 # 交互式输入
-read -rp "请输入密钥别名 (默认: fqp): " KEY_ALIAS
-KEY_ALIAS=${KEY_ALIAS:-fqp}
+read -rp "请输入密钥别名 (默认: fcitx5-android-quicksend-plugin): " KEY_ALIAS
+KEY_ALIAS=${KEY_ALIAS:-fcitx5-android-quicksend-plugin}
 
 read -rsp "请输入密钥库密码: " STORE_PASSWORD
 echo ""
@@ -52,57 +52,45 @@ ST=${ST:-Beijing}
 read -rp "国家代码 (C，默认: CN): " C
 C=${C:-CN}
 
-# 确保 app 目录存在
-mkdir -p app
-
-# 生成 keystore
+# 生成 keystore（通过环境变量传密码，避免密码出现在命令行参数与进程列表中）
 echo ""
 echo "正在生成密钥库..."
+umask 077
+KEYTOOL_STORE_PASS="$STORE_PASSWORD" \
+KEYTOOL_KEY_PASS="$KEY_PASSWORD" \
 keytool -genkeypair \
     -v \
+    -storetype PKCS12 \
     -keystore "$KEYSTORE_FILE" \
     -alias "$KEY_ALIAS" \
     -keyalg RSA \
     -keysize 2048 \
     -validity "$VALIDITY" \
-    -storepass "$STORE_PASSWORD" \
-    -keypass "$KEY_PASSWORD" \
+    -storepass:env KEYTOOL_STORE_PASS \
+    -keypass:env KEYTOOL_KEY_PASS \
     -dname "CN=$CN, OU=$OU, O=$O, L=$L, ST=$ST, C=$C"
 
-# 生成 keystore.properties
+# 生成 keystore.properties（与 build.gradle.kts 约定对齐）
 cat > "$PROPERTIES_FILE" << EOF
-STORE_FILE=release.keystore
+STORE_FILE=$KEYSTORE_FILE
 STORE_PASSWORD=$STORE_PASSWORD
 KEY_ALIAS=$KEY_ALIAS
 KEY_PASSWORD=$KEY_PASSWORD
 EOF
+chmod 600 "$KEYSTORE_FILE" "$PROPERTIES_FILE"
 
 echo ""
 echo "=== 生成完成 ==="
 echo ""
-echo "已生成文件:"
+echo "已生成文件（权限 600）:"
 echo "  - $KEYSTORE_FILE"
 echo "  - $PROPERTIES_FILE"
 echo ""
-
-# 输出 GitHub Secrets 信息
-KEYSTORE_BASE64=$(base64 -w 0 "$KEYSTORE_FILE")
-
-echo "=== GitHub Secrets 配置 ==="
-echo ""
-echo "请在 GitHub 仓库 Settings -> Secrets and variables -> Actions 中添加以下 Secrets:"
-echo ""
-echo "KEYSTORE_BASE64:"
-echo "  $KEYSTORE_BASE64"
-echo ""
-echo "KEYSTORE_PASSWORD:"
-echo "  $STORE_PASSWORD"
-echo ""
-echo "KEY_ALIAS:"
-echo "  $KEY_ALIAS"
-echo ""
-echo "KEY_PASSWORD:"
-echo "  $KEY_PASSWORD"
+echo "=== GitHub Secrets 配置指引 ==="
+echo "请在 GitHub 仓库 Settings -> Secrets and variables -> Actions 中配置:"
+echo "  - KEYSTORE_BASE64: 执行 'base64 -w 0 $KEYSTORE_FILE' 获取（不在终端回显密钥内容）"
+echo "  - KEYSTORE_PASSWORD / KEY_PASSWORD: 使用刚才设置的密码（已保存在 $PROPERTIES_FILE）"
+echo "  - KEY_ALIAS: $KEY_ALIAS"
 echo ""
 echo "注意: keystore.properties 和 release.keystore 已在 .gitignore 中排除，不会被提交到仓库。"
 

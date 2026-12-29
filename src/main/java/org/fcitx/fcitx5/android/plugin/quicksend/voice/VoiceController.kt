@@ -43,7 +43,9 @@ class VoiceController(
     private val _state = MutableStateFlow<VoiceUiState>(VoiceUiState.Idle)
     val state: StateFlow<VoiceUiState> = _state.asStateFlow()
 
-    private var recognizer: SpeechRecognizer? = null
+    @Volatile private var recognizer: SpeechRecognizer? = null
+    @Volatile private var pendingPause = false
+    private var startJob: Job? = null
     private var collectJob: Job? = null
     private var committedVoiceCharCount = 0
     private var partialBackspaceOffset = 0
@@ -57,16 +59,20 @@ class VoiceController(
         ) return
         if (current is VoiceUiState.Paused) {
             VoiceLog.i(TAG, "resume from paused")
-            recognizer?.resumeRecording()
-            _state.value = VoiceUiState.Listening
+            pendingPause = false
+            val rec = recognizer
+            rec?.resumeRecording()
+            _state.value = if (rec != null) VoiceUiState.Listening else VoiceUiState.Initializing
             return
         }
         VoiceLog.i(TAG, "start: creating recognizer")
         _state.value = VoiceUiState.Initializing
+        pendingPause = false
         committedVoiceCharCount = 0
         partialBackspaceOffset = 0
         rawPartialText = ""
-        scope.launch(Dispatchers.IO) {
+        startJob?.cancel()
+        startJob = scope.launch(Dispatchers.IO) {
             // 注意：recognizerFactory()/start() 都是 suspend；不能用 runCatching 包裹——
             // 它会吞掉 CancellationException，导致 destroy() 取消作用域时误报
             // "recognizer creation failed" / "recognizer start failed"。这里显式重抛取消。
@@ -81,6 +87,7 @@ class VoiceController(
             }
             VoiceLog.i(TAG, "recognizer created")
             recognizer = rec
+            if (pendingPause) rec.pauseRecording()
             collectJob?.cancel()
             collectJob = scope.launch {
                 rec.events.collect { handle(it) }
@@ -88,6 +95,7 @@ class VoiceController(
             try {
                 rec.start()
             } catch (cancellation: CancellationException) {
+                rec.releaseNow()
                 throw cancellation
             } catch (t: Throwable) {
                 VoiceLog.e(TAG, "recognizer start failed", t)
@@ -96,7 +104,9 @@ class VoiceController(
                 return@launch
             }
             VoiceLog.i(TAG, "recognizer started")
-            if (_state.value !is VoiceUiState.Error && _state.value !is VoiceUiState.Paused) {
+            if (pendingPause || _state.value is VoiceUiState.Paused) {
+                rec.pauseRecording()
+            } else if (_state.value is VoiceUiState.Initializing) {
                 _state.value = VoiceUiState.Listening
             }
         }
@@ -109,6 +119,7 @@ class VoiceController(
             current !is VoiceUiState.Partial
         ) return
         VoiceLog.i(TAG, "pause requested")
+        pendingPause = true
         recognizer?.pauseRecording()
         val text = (current as? VoiceUiState.Partial)?.text.orEmpty()
         _state.value = VoiceUiState.Paused(text)
@@ -165,12 +176,12 @@ class VoiceController(
                 withContext(Dispatchers.IO) {
                     val r = remote()
                     if (r == null) {
-                        VoiceLog.w(TAG, "partial ignored (no remote): \"$adjusted\"")
+                        VoiceLog.w(TAG, "partial ignored (no remote), len=${adjusted.length}")
                     } else {
                         val res = runCatching { r.setComposingText(adjusted) }
                         VoiceLog.d(
                             TAG,
-                            "partial \"${event.text}\" → setComposingText \"$adjusted\" " +
+                            "partial len=${event.text.length} → setComposingText len=${adjusted.length} " +
                                 if (res.isSuccess) "ok" else "fail: ${res.exceptionOrNull()}"
                         )
                     }
@@ -189,17 +200,17 @@ class VoiceController(
                 val sink = onFinalResult
                 if (sink != null) {
                     // 测试模式：不经 IPC 提交，把最终文本回调给上层判定
-                    VoiceLog.i(TAG, "final \"${event.text}\" → onFinalResult \"$refined\" (test mode)")
+                    VoiceLog.i(TAG, "final len=${event.text.length} → onFinalResult len=${refined.length} (test mode)")
                     sink(refined)
                 } else withContext(Dispatchers.IO) {
                     val r = remote()
                     if (r == null) {
-                        VoiceLog.w(TAG, "final ignored (no remote): \"$refined\"")
+                        VoiceLog.w(TAG, "final ignored (no remote), len=${refined.length}")
                     } else {
                         val res = runCatching { r.commitText(refined, -1) }
                         VoiceLog.i(
                             TAG,
-                            "final \"${event.text}\" → commit \"$refined\" " +
+                            "final len=${event.text.length} → commit len=${refined.length} " +
                                 if (res.isSuccess) "ok" else "fail: ${res.exceptionOrNull()}"
                         )
                         if (res.isSuccess) committedVoiceCharCount += refined.length
@@ -216,13 +227,21 @@ class VoiceController(
 
     fun finish() {
         VoiceLog.i(TAG, "finish requested")
+        val rec = recognizer
+        if (rec == null) {
+            // 仍在初始化阶段尚未创建识别器：直接取消启动并结束会话，避免永久卡在 Finishing
+            startJob?.cancel()
+            startJob = null
+            endSession()
+            return
+        }
         _state.value = VoiceUiState.Finishing
         scope.launch {
             // stop() 是 suspend；正常运行时，final 结果会通过 events 回调经 handle(Final)
             // 触发 endSession()。这里只在 stop() 抛出「真实异常」时兜底结束会话；
             // 若是作用域被取消（destroy()），直接重抛，避免误报 "stop failed" 与二次 endSession。
             try {
-                recognizer?.stop()
+                rec.stop()
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (t: Throwable) {
@@ -234,6 +253,8 @@ class VoiceController(
 
     fun close() {
         VoiceLog.i(TAG, "close requested")
+        startJob?.cancel()
+        startJob = null
         scope.launch {
             try {
                 recognizer?.cancel()
@@ -261,6 +282,8 @@ class VoiceController(
 
     fun destroy() {
         VoiceLog.i(TAG, "destroy")
+        startJob?.cancel()
+        startJob = null
         collectJob?.cancel()
         recognizer?.releaseNow()
         runCatching { scope.cancel() }

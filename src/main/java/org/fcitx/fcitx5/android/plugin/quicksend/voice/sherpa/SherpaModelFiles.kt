@@ -4,13 +4,12 @@
  */
 package org.fcitx.fcitx5.android.plugin.quicksend.voice.sherpa
 
+import android.content.SharedPreferences
+import org.fcitx.fcitx5.android.plugin.quicksend.QuickSendPrefs
 import java.io.File
 
 /**
  * Sherpa 流式 Zipformer-transducer 模型的 4 个必需文件名。
- *
- * 默认对应 `sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30`（中文，Large，14k 小时训练），
- * int8 量化版兼顾体积与精度。文件名可在设置页"高级"中覆盖以适配其它流式模型。
  */
 data class SherpaModelNames(
     val encoder: String = DEFAULT_ENCODER,
@@ -26,11 +25,27 @@ data class SherpaModelNames(
         const val DEFAULT_DECODER = "decoder.onnx"
         const val DEFAULT_JOINER = "joiner.int8.onnx"
         const val DEFAULT_TOKENS = "tokens.txt"
+
+        fun sanitizeFileName(raw: String?, fallback: String): String {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty()) return fallback
+            if (trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..")) {
+                return fallback
+            }
+            return trimmed
+        }
+
+        fun fromPrefs(prefs: SharedPreferences): SherpaModelNames = SherpaModelNames(
+            encoder = sanitizeFileName(prefs.getString(QuickSendPrefs.VOICE_NAME_ENCODER, null), DEFAULT_ENCODER),
+            decoder = sanitizeFileName(prefs.getString(QuickSendPrefs.VOICE_NAME_DECODER, null), DEFAULT_DECODER),
+            joiner = sanitizeFileName(prefs.getString(QuickSendPrefs.VOICE_NAME_JOINER, null), DEFAULT_JOINER),
+            tokens = sanitizeFileName(prefs.getString(QuickSendPrefs.VOICE_NAME_TOKENS, null), DEFAULT_TOKENS)
+        )
     }
 }
 
 /**
- * 解析模型目录，返回 4 个文件的绝对路径并校验存在。
+ * 解析模型目录，返回 4 个文件的绝对路径并校验存在与路径安全。
  */
 data class SherpaModelFiles(
     val encoder: String,
@@ -40,8 +55,15 @@ data class SherpaModelFiles(
 ) {
     companion object {
         fun resolve(modelDir: File, names: SherpaModelNames = SherpaModelNames()): SherpaModelFiles {
+            val canonicalDir = modelDir.canonicalFile
             fun path(name: String): String {
+                require(!name.contains('/') && !name.contains('\\') && !name.contains("..")) {
+                    "Invalid model file name: $name"
+                }
                 val f = File(modelDir, name)
+                require(f.canonicalFile.parentFile == canonicalDir) {
+                    "Model path escapes modelDir: $name"
+                }
                 require(f.exists() && f.length() > 0) { "Sherpa model file missing or empty: ${f.absolutePath}" }
                 return f.absolutePath
             }

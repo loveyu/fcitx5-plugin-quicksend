@@ -3,6 +3,7 @@ package org.fcitx.fcitx5.android.plugin.quicksend.data.db
 import androidx.room.TypeConverter
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import org.fcitx.fcitx5.android.plugin.quicksend.AppLog
 import org.fcitx.fcitx5.android.plugin.quicksend.data.ContentSegment
 
 /** 将 [ContentSegment] 列表序列化为 JSON 字符串存储到 Room。 */
@@ -19,5 +20,7 @@ class QuickSendConverters {
 
     @TypeConverter
     fun toSegmentList(value: String): List<ContentSegment> =
-        json.decodeFromString(value)
+        runCatching { json.decodeFromString<List<ContentSegment>>(value) }
+            .onFailure { AppLog.e("QuickSendConverters", "Corrupt segments JSON in DB", it) }
+            .getOrDefault(emptyList())
 }

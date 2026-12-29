@@ -78,45 +78,43 @@ private fun LogSettingsScreen(onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
 
     var debugEnabled by remember { mutableStateOf(AppLog.isDebugEnabled()) }
+    var logPath by remember { mutableStateOf("") }
     var sizeText by remember { mutableStateOf("") }
     var tailText by remember { mutableStateOf("") }
     var showClear by remember { mutableStateOf(false) }
 
     fun loadPreview() {
         scope.launch {
-            val (size, tail) = withContext(Dispatchers.IO) {
+            val (path, size, tail) = withContext(Dispatchers.IO) {
+                val p = AppLog.path(context)
                 val f = AppLog.file(context)
                 val sz = formatSize(f?.length() ?: 0L)
-                val t = runCatching {
-                    if (f == null || f.length() == 0L) {
-                        context.getString(R.string.log_preview_empty)
-                    } else {
-                        f.readText().lineSequence().toList()
-                            .takeLast(MAX_PREVIEW_LINES)
-                            .joinToString("\n")
-                    }
-                }.getOrDefault(context.getString(R.string.log_preview_empty))
-                sz to t
+                val t = AppLog.readTail(context, MAX_PREVIEW_LINES)
+                    .ifEmpty { context.getString(R.string.log_preview_empty) }
+                Triple(p, sz, t)
             }
+            logPath = path
             sizeText = size
             tailText = tail
         }
     }
 
     fun shareLog() {
-        val file = AppLog.file(context)
-        if (file == null) {
-            Toast.makeText(context, R.string.log_unavailable, Toast.LENGTH_SHORT).show()
-            return
+        scope.launch {
+            val file = withContext(Dispatchers.IO) { AppLog.file(context) }
+            if (file == null) {
+                Toast.makeText(context, R.string.log_unavailable, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val uri = FileProvider.getUriForFile(context, "${BuildConfig.APPLICATION_ID}.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, context.getString(R.string.log_settings_title))
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(intent, context.getString(R.string.log_share_title)))
         }
-        val uri = FileProvider.getUriForFile(context, "${BuildConfig.APPLICATION_ID}.fileprovider", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, context.getString(R.string.log_settings_title))
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(Intent.createChooser(intent, context.getString(R.string.log_share_title)))
     }
 
     LaunchedEffect(Unit) { loadPreview() }
@@ -156,7 +154,7 @@ private fun LogSettingsScreen(onBack: () -> Unit) {
             SectionHeader(stringResource(R.string.log_path_label))
             SelectionContainer {
                 Text(
-                    AppLog.path(context),
+                    logPath,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -218,9 +216,11 @@ private fun LogSettingsScreen(onBack: () -> Unit) {
             confirmButton = {
                 TextButton(onClick = {
                     showClear = false
-                    AppLog.clear(context)
-                    Toast.makeText(context, R.string.log_cleared_toast, Toast.LENGTH_SHORT).show()
-                    loadPreview()
+                    scope.launch {
+                        AppLog.clearAndWait(context)
+                        Toast.makeText(context, R.string.log_cleared_toast, Toast.LENGTH_SHORT).show()
+                        loadPreview()
+                    }
                 }) { Text(stringResource(R.string.confirm)) }
             },
             dismissButton = {

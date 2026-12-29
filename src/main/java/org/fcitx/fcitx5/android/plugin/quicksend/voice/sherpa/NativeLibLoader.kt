@@ -11,14 +11,8 @@ import java.io.File
 /**
  * 动态加载 Sherpa-ONNX 的 4 个原生库（不再随 APK 打包）。
  *
- * Sherpa 的 [com.k2fsa.sherpa.onnx.OnlineRecognizer] 在其静态块里调用
- * `System.loadLibrary("sherpa-onnx-jni")`，而该调用只在类加载器的 native 库目录里查找。
- * 由于 APK 不再打包 .so，必须：
- *   1. 先按依赖顺序 [LIB_LOAD_ORDER] `System.load` 各 .so（含 jni 本体），让它们进入链接器命名空间；
- *   2. 通过反射把 .so 所在目录注入 [dalvik.system.DexPathList] 的 `nativeLibraryPathElements`，
- *      使上面那个 `System.loadLibrary` 能解析到 jni 路径（随后 ART 按 path 去重，直接命中已加载实例）。
- *
- * 一个进程内 .so 只能加载一次、不可卸载；更换版本需重启 App（见 [NativeLibManager]）。
+ * - 加载前确保每个 `.so` 只读（`setWritable(false, false)`），满足 Android 14+ SAFER_DYNAMIC_CODE_LOADING；
+ * - 一个进程内 `.so` 只能加载一次、不可卸载；更换版本需重启 App。
  */
 object NativeLibLoader {
 
@@ -35,23 +29,18 @@ object NativeLibLoader {
     @Volatile
     private var loadedVersion: String? = null
 
+    @Volatile
+    var lastError: String? = null
+        private set
+
     private val lock = Any()
 
     /** 是否已在本进程内加载过 .so。 */
     val isLoaded: Boolean get() = loadedVersion != null
 
-    /** 已加载的版本标识（源 URL）；未加载返回 null。 */
+    /** 已加载的版本标识；未加载返回 null。 */
     fun loadedVersion(): String? = loadedVersion
 
-    /**
-     * 加载 [libDir] 中的 4 个 .so，并记录 [version] 标识。
-     *
-     * - 已加载同版本：直接返回 true。
-     * - 已加载其它版本：无法热替换，返回 false（调用方应提示用户重启）。
-     * - 未加载：执行 System.load + 注入路径；成功返回 true，失败返回 false。
-     *
-     * 仅做加载（毫秒级），不做下载/解压——下载由 [NativeLibManager] 负责。
-     */
     fun ensureLoaded(context: Context, libDir: File, version: String): Boolean {
         synchronized(lock) {
             val current = loadedVersion
@@ -63,17 +52,23 @@ object NativeLibLoader {
                 )
                 return false
             }
+            lastError = null
             return try {
                 // 1) 注入目录到类加载器，使 OnlineRecognizer 静态块的 loadLibrary 能找到 jni 库
                 val cl = context.classLoader ?: ClassLoader.getSystemClassLoader()
                 if (!injectNativeLibDir(cl, libDir)) {
-                    VoiceLog.e(TAG, "inject native lib dir failed: $libDir")
+                    val msg = "inject native lib dir failed: $libDir"
+                    lastError = msg
+                    VoiceLog.e(TAG, msg)
                     return false
                 }
-                // 2) 按依赖顺序 System.load 全部 .so（jni 依赖前三个已先行加载）
+                // 2) 按依赖顺序 System.load 全部 .so；加载前强制只读兼容 Android 14+ DCL
                 for (name in LIB_LOAD_ORDER) {
                     val f = File(libDir, name)
                     require(f.isFile && f.length() > 0) { "missing or empty native lib: ${f.absolutePath}" }
+                    if (f.canWrite()) {
+                        f.setWritable(false, false)
+                    }
                     VoiceLog.i(TAG, "System.load(${f.name})")
                     System.load(f.absolutePath)
                 }
@@ -81,6 +76,7 @@ object NativeLibLoader {
                 VoiceLog.i(TAG, "native libs loaded (version=$version)")
                 true
             } catch (t: Throwable) {
+                lastError = "${t.javaClass.simpleName}: ${t.message}"
                 VoiceLog.e(TAG, "native lib load failed: ${t.message}", t)
                 false
             }
@@ -88,30 +84,25 @@ object NativeLibLoader {
     }
 
     /**
-     * 反射把 [dir] 加入 [dalvik.system.BaseDexClassLoader] 的
-     * `nativeLibraryPathElements`（NativeLibraryElement[]）。API 26+ 适用。
+     * 反射把 [dir] 加入 [dalvik.system.BaseDexClassLoader] 的 `nativeLibraryPathElements`。
+     * 兼容 `old` 为空数组的情况（APK 排除全部内置 `.so` 时可能出现）。
      */
     private fun injectNativeLibDir(loader: ClassLoader, dir: File): Boolean {
         return try {
             val baseCls = Class.forName("dalvik.system.BaseDexClassLoader")
             val pathListField = baseCls.getDeclaredField("pathList").apply { isAccessible = true }
             val pathList = pathListField.get(loader) ?: return false
-            val plc = pathList.javaClass // dalvik.system.DexPathList
+            val plc = pathList.javaClass
 
             val elemsField = plc.getDeclaredField("nativeLibraryPathElements").apply { isAccessible = true }
-            val old = elemsField.get(pathList) as Array<*>
-            if (old.isEmpty()) return false
+            val old = elemsField.get(pathList) as? Array<*> ?: emptyArray<Any>()
 
-            // NativeLibraryElement 是 DexPathList 的嵌套静态类，类名随版本/混淆不确定；
-            // 直接从现有数组的组件类型取，避免硬编码类名（旧写法 "dalvik.system.NativeLibraryElement" 会 CNFE）。
             val elemCls = old.javaClass.componentType
+                ?.takeIf { it != Any::class.java }
                 ?: Class.forName("dalvik.system.DexPathList\$NativeLibraryElement")
 
-            // 若已注入过同目录则跳过
             if (anyElementPointsTo(elemCls, old, dir)) return true
 
-            // 构造 NativeLibraryElement(File)（目录形式）。该构造为包私有，须用
-            // getDeclaredConstructor + setAccessible(true)；个别版本只有双参构造则回退。
             val newElem = runCatching {
                 elemCls.getDeclaredConstructor(File::class.java).apply { isAccessible = true }.newInstance(dir)
             }.getOrElse {
@@ -119,12 +110,12 @@ object NativeLibLoader {
                     .apply { isAccessible = true }.newInstance(dir, null)
             }
 
+            @Suppress("UNCHECKED_CAST")
             val merged = java.lang.reflect.Array.newInstance(elemCls, old.size + 1) as Array<Any?>
             merged[0] = newElem
             for (i in old.indices) merged[i + 1] = old[i]
             elemsField.set(pathList, merged)
 
-            // 同步 nativeLibraryDirectories（保持一致性；字段不存在则忽略）
             runCatching {
                 val dirsField = plc.getDeclaredField("nativeLibraryDirectories").apply { isAccessible = true }
                 @Suppress("UNCHECKED_CAST")
@@ -135,6 +126,7 @@ object NativeLibLoader {
             VoiceLog.i(TAG, "injected native lib dir: $dir")
             true
         } catch (t: Throwable) {
+            lastError = "${t.javaClass.simpleName}: ${t.message}"
             VoiceLog.e(TAG, "injectNativeLibDir failed: ${t.message}", t)
             false
         }

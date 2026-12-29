@@ -154,7 +154,7 @@ private fun VoiceSettingsScreen(onBack: () -> Unit) {
 
     // 进入页面时刷新就绪态（下载/删除可能在设置页之外发生）
     LaunchedEffect(Unit) {
-        VoiceModelManager.refresh(context)
+        VoiceModelManager.refresh(context, SherpaModelNames.fromPrefs(prefs))
         NativeLibManager.refresh(context)
         needsRestart.value = NativeLibManager.needsRestart(context)
     }

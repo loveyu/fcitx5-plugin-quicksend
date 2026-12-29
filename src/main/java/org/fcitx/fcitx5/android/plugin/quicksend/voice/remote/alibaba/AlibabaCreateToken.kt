@@ -9,8 +9,13 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.SimpleTimeZone
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import org.fcitx.fcitx5.android.plugin.quicksend.voice.VoiceLog
+import org.fcitx.fcitx5.android.plugin.quicksend.voice.net.ProxyConfig
+import org.fcitx.fcitx5.android.plugin.quicksend.voice.net.VoiceHttp
+import org.fcitx.fcitx5.android.plugin.quicksend.voice.net.applyProxy
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.remote.Rfc4648Base64
 
 /**
@@ -18,14 +23,15 @@ import org.fcitx.fcitx5.android.plugin.quicksend.voice.remote.Rfc4648Base64
  *
  * 文档：https://help.aliyun.com/zh/isi/getting-started/use-http-or-https-to-obtain-an-access-token
  *
- * 流程：HMAC-SHA1 签名 → GET nls-meta.cn-shanghai.aliyuncs.com/?... → 返回 Token.Id + ExpireTime。
- * 无 Android 依赖，纯 JVM，可单测。
+ * 流程：HMAC-SHA1 签名 → GET https://nls-meta.cn-shanghai.aliyuncs.com/?... → 返回 Token.Id + ExpireTime。
+ * 签名逻辑无 Android 依赖，纯 JVM，可单测。
  */
 object AlibabaCreateToken {
 
+    private const val TAG = "AlibabaToken"
     private const val ALGORITHM = "HmacSHA1"
     private const val UTF8 = "UTF-8"
-    private const val TOKEN_API = "http://nls-meta.cn-shanghai.aliyuncs.com/"
+    private const val TOKEN_API = "https://nls-meta.cn-shanghai.aliyuncs.com/"
     private const val ACTION = "CreateToken"
     private const val VERSION = "2019-02-28"
 
@@ -34,8 +40,13 @@ object AlibabaCreateToken {
      *
      * @param accessKeyId     阿里云 AccessKey ID
      * @param accessKeySecret 阿里云 AccessKey Secret
+     * @param proxy           可选代理配置（与后端设置保持一致）
      */
-    fun fetchToken(accessKeyId: String, accessKeySecret: String): TokenResult? {
+    fun fetchToken(
+        accessKeyId: String,
+        accessKeySecret: String,
+        proxy: ProxyConfig = ProxyConfig.NONE
+    ): TokenResult? {
         val params = linkedMapOf(
             "AccessKeyId" to accessKeyId,
             "Action" to ACTION,
@@ -56,9 +67,19 @@ object AlibabaCreateToken {
             val request = okhttp3.Request.Builder().url(signedUrl)
                 .header("Accept", "application/json")
                 .get().build()
-            val response = okhttp3.OkHttpClient().newCall(request).execute()
-            response.body?.use { body ->
-                val obj = org.json.JSONObject(body.string())
+            val client = VoiceHttp.baseBuilder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .writeTimeout(10, TimeUnit.SECONDS)
+                .applyProxy(proxy)
+                .build()
+            client.newCall(request).execute().use { response ->
+                val rawBody = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    VoiceLog.w(TAG, "CreateToken HTTP ${response.code}: ${rawBody.take(120)}")
+                    return null
+                }
+                val obj = org.json.JSONObject(rawBody)
                 val tokenObj = obj.optJSONObject("Token") ?: return null
                 val id = tokenObj.optString("Id", "")
                 val expireTime = tokenObj.optLong("ExpireTime", 0)
@@ -66,6 +87,7 @@ object AlibabaCreateToken {
                 else TokenResult(id, expireTime)
             }
         } catch (e: Exception) {
+            VoiceLog.w(TAG, "CreateToken failed: ${e.javaClass.simpleName}: ${e.message}")
             null
         }
     }

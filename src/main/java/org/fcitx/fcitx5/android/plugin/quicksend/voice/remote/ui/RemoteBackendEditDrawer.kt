@@ -201,16 +201,50 @@ fun RemoteBackendEditDrawer(
     }
 
     fun startTest(saved: RemoteBackend) {
-        // 先 upsert（保证 tested 能按 id 回写），再拉起测试浮层
+        val hasRecord = androidx.core.content.ContextCompat.checkSelfPermission(
+            context, android.Manifest.permission.RECORD_AUDIO
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!hasRecord) {
+            android.widget.Toast.makeText(
+                context,
+                org.fcitx.fcitx5.android.plugin.quicksend.R.string.voice_need_record_permission,
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        if (!android.provider.Settings.canDrawOverlays(context)) {
+            android.widget.Toast.makeText(
+                context,
+                org.fcitx.fcitx5.android.plugin.quicksend.R.string.voice_need_overlay_permission,
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        // 先 upsert（保证 tested 能按 id 回写），仅传 backendId 避免在 Intent 中暴露明文密钥
         onSave(saved)
-        val json = RemoteBackendStore.encode(saved)
-        ContextCompat.startForegroundService(
-            context,
-            Intent(context, VoiceOverlayService::class.java)
-                .setAction(VoiceOverlayService.ACTION_START)
-                .putExtra(VoiceOverlayService.EXTRA_TEST_MODE, true)
-                .putExtra(VoiceOverlayService.EXTRA_TEST_BACKEND_JSON, json)
-        )
+        try {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, VoiceOverlayService::class.java)
+                    .setAction(VoiceOverlayService.ACTION_START)
+                    .putExtra(VoiceOverlayService.EXTRA_TEST_MODE, true)
+                    .putExtra(VoiceOverlayService.EXTRA_TEST_BACKEND_ID, saved.id)
+            )
+        } catch (e: SecurityException) {
+            android.widget.Toast.makeText(
+                context,
+                org.fcitx.fcitx5.android.plugin.quicksend.R.string.voice_need_record_permission,
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+            return
+        } catch (e: IllegalStateException) {
+            android.widget.Toast.makeText(
+                context,
+                e.message ?: "无法启动测试语音服务",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+            return
+        }
         scope.launch { sheetState.hide() }.invokeOnCompletion { onDismiss() }
     }
 

@@ -140,6 +140,20 @@ class VoiceOverlayService : Service() {
             remoteService = null
             mainHandler.post { closeAndStop() }
         }
+
+        override fun onBindingDied(name: ComponentName) {
+            VoiceLog.w(TAG, "fcitx IQuickSendService binding died")
+            registered = false
+            remoteService = null
+            mainHandler.post { closeAndStop() }
+        }
+
+        override fun onNullBinding(name: ComponentName) {
+            VoiceLog.w(TAG, "fcitx IQuickSendService null binding")
+            registered = false
+            remoteService = null
+            mainHandler.post { closeAndStop() }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -148,27 +162,52 @@ class VoiceOverlayService : Service() {
         super.onCreate()
         VoiceLog.i(TAG, "onCreate")
         windowManager = getSystemService(WINDOW_SERVICE) as? android.view.WindowManager
-        startForegroundCompat()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         VoiceLog.i(TAG, "onStartCommand action=${intent?.action}")
-        startForegroundCompat()
         if (intent?.action != ACTION_START) {
-            stopSelf()
+            stopSelf(startId)
             return START_NOT_STICKY
         }
-        // 单后端测试模式：携带待测后端 JSON。设置页点「测试」时拉起。
-        if (intent.getBooleanExtra(EXTRA_TEST_MODE, false)) {
-            val json = intent.getStringExtra(EXTRA_TEST_BACKEND_JSON)
-            testBackend = json?.let { runCatching { backendJson.decodeFromString<RemoteBackend>(it) }.getOrNull() }
-            inTestMode = testBackend != null
-            if (!inTestMode) {
-                VoiceLog.w(TAG, "test mode requested but backend json missing/invalid")
-                stopSelf()
+        // Android 14+ foregroundServiceType=microphone 要求先具备 RECORD_AUDIO 权限；
+        // 无权限或被系统 FGS 限制拒绝时，安全提示并退出而不崩溃。
+        if (!hasRecordAudio()) {
+            VoiceLog.w(TAG, "onStartCommand: RECORD_AUDIO not granted")
+            Toast.makeText(this, getString(R.string.voice_need_record_permission), Toast.LENGTH_LONG).show()
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        if (!startForegroundCompat()) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        // 单后端测试模式：优先按 backendId 读取（避免在 Intent 中传递明文密钥），保留 JSON 兼容。
+        val wantTestMode = intent.getBooleanExtra(EXTRA_TEST_MODE, false)
+        if (wantTestMode) {
+            val byId = intent.getStringExtra(EXTRA_TEST_BACKEND_ID)?.let { id ->
+                RemoteBackendStore.list(this).find { it.id == id }
+            }
+            val byJson = if (byId == null) {
+                intent.getStringExtra(EXTRA_TEST_BACKEND_JSON)?.let {
+                    runCatching { backendJson.decodeFromString<RemoteBackend>(it) }.getOrNull()
+                }
+            } else null
+            val resolved = byId ?: byJson
+            if (resolved == null) {
+                VoiceLog.w(TAG, "test mode requested but backend missing/invalid")
+                stopSelf(startId)
                 return START_NOT_STICKY
             }
-            VoiceLog.i(TAG, "test mode for backend id=${testBackend?.id}")
+            if (controller != null) teardownCurrentController()
+            testBackend = resolved
+            inTestMode = true
+            VoiceLog.i(TAG, "test mode for backend id=${resolved.id}")
+        } else if (inTestMode) {
+            // 从测试模式切回正常模式时重建会话
+            if (controller != null) teardownCurrentController()
+            inTestMode = false
+            testBackend = null
         }
         if (!bound) {
             bound = runCatching {
@@ -178,9 +217,15 @@ class VoiceOverlayService : Service() {
                     Context.BIND_AUTO_CREATE
                 )
             }.getOrDefault(false)
+            if (!bound) {
+                runCatching { unbindService(connection) }
+            }
             VoiceLog.i(TAG, "bindService result=$bound (target=$fcitxAppId)")
         }
-        showOverlay()
+        if (!showOverlay()) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         evaluateAndStart()
         return START_NOT_STICKY
     }
@@ -216,7 +261,8 @@ class VoiceOverlayService : Service() {
 
         // 正常模式：构建优先级链（enable && tested）。链空且本地模型未就绪 → 阻塞。
         remoteQueue = RemoteBackendStore.activeBackends(this)
-        if (remoteQueue.isEmpty() && !VoiceModelManager.isReady(this)) {
+        val modelNames = SherpaModelNames.fromPrefs(prefs)
+        if (remoteQueue.isEmpty() && !VoiceModelManager.isReady(this, modelNames)) {
             VoiceLog.w(TAG, "evaluate: no active remote and model not ready")
             showPrompt(getString(R.string.voice_model_not_ready))
             return
@@ -270,7 +316,8 @@ class VoiceOverlayService : Service() {
      */
     private fun switchToLocalMode(displayMode: VoiceMode, reason: String) {
         val prefs = currentPrefs ?: return
-        if (!VoiceModelManager.isReady(this)) {
+        val modelNames = SherpaModelNames.fromPrefs(prefs)
+        if (!VoiceModelManager.isReady(this, modelNames)) {
             AppLog.e(TAG, "cannot switch to local, model not ready ($reason)")
             mainHandler.post {
                 Toast.makeText(this, getString(R.string.voice_fallback_failed), Toast.LENGTH_LONG).show()
@@ -371,9 +418,9 @@ class VoiceOverlayService : Service() {
             numThreads = readIntPref(prefs, QuickSendPrefs.VOICE_NUM_THREADS, RecognitionConfig.DEFAULT_NUM_THREADS),
             provider = prefs.getString(QuickSendPrefs.VOICE_PROVIDER, RecognitionConfig.DEFAULT_PROVIDER) ?: RecognitionConfig.DEFAULT_PROVIDER
         )
-        val names = SherpaModelNames()
-        val rec = SherpaModelHolder.getOrLoad(dir, names, recConfig)
-        return SherpaRecognizer(rec)
+        val names = SherpaModelNames.fromPrefs(prefs)
+        val lease = SherpaModelHolder.acquire(dir, names, recConfig)
+        return SherpaRecognizer(lease)
     }
 
     // 设置页识别参数经编辑框以「字符串」写入 SharedPreferences，但此处需要强类型值。
@@ -562,9 +609,14 @@ class VoiceOverlayService : Service() {
             append(text)
         }
 
-    private fun showOverlay() {
-        if (overlayView != null) return
-        val wm = windowManager ?: return
+    private fun showOverlay(): Boolean {
+        if (overlayView != null) return true
+        if (!android.provider.Settings.canDrawOverlays(this)) {
+            VoiceLog.w(TAG, "showOverlay: SYSTEM_ALERT_WINDOW not granted")
+            Toast.makeText(this, getString(R.string.voice_need_overlay_permission), Toast.LENGTH_LONG).show()
+            return false
+        }
+        val wm = windowManager ?: return false
 
         val title = TextView(this).apply {
             text = getString(R.string.voice_overlay_title)
@@ -683,8 +735,14 @@ class VoiceOverlayService : Service() {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             y = dp(80)
         }
-        runCatching { wm.addView(container, lp) }
+        val added = runCatching { wm.addView(container, lp) }
+            .onFailure { VoiceLog.e(TAG, "showOverlay addView failed: ${it.message}", it) }
+            .isSuccess
+        if (!added) {
+            return false
+        }
         overlayView = container
+        return true
     }
 
     private fun makeButton(text: String, secondary: Boolean, onClick: () -> Unit): TextView =
@@ -786,8 +844,8 @@ class VoiceOverlayService : Service() {
         controller?.destroy()
         controller = null
         removeOverlay()
-        // 用户关闭语音输入：释放本会话加载的本地模型内存（含远端失败/强制本地的回退场景）。
-        runCatching { SherpaModelHolder.release() }
+        // 异步按引用计数释放本地模型内存，避免在主线程阻塞等锁或与活跃 native 线程撞车产生 UAF。
+        runCatching { SherpaModelHolder.releaseAsync() }
         runCatching { if (bound) { unbindService(connection); bound = false } }
         remoteService = null
         scope.cancel()
@@ -795,7 +853,7 @@ class VoiceOverlayService : Service() {
         super.onDestroy()
     }
 
-    private fun startForegroundCompat() {
+    private fun startForegroundCompat(): Boolean {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
@@ -809,10 +867,19 @@ class VoiceOverlayService : Service() {
             .setContentText(getString(R.string.voice_notif_text))
             .setOngoing(true)
             .build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } else {
-            startForeground(NOTIF_ID, notif)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+            true
+        } catch (e: SecurityException) {
+            VoiceLog.e(TAG, "startForeground denied: ${e.message}", e)
+            false
+        } catch (e: IllegalStateException) {
+            VoiceLog.e(TAG, "startForeground not allowed: ${e.message}", e)
+            false
         }
     }
 
@@ -848,7 +915,9 @@ class VoiceOverlayService : Service() {
         const val ACTION_START = "org.fcitx.fcitx5.android.plugin.quicksend.voice.START"
         /** 单后端测试模式开关（intent extra，boolean）。 */
         const val EXTRA_TEST_MODE = "test_mode"
-        /** 待测后端 JSON（intent extra，[RemoteBackend] 序列化串）。 */
+        /** 待测后端 ID（推荐，避免在 Intent extras 中传明文密钥）。 */
+        const val EXTRA_TEST_BACKEND_ID = "test_backend_id"
+        /** 待测后端 JSON（兼容旧调用）。 */
         const val EXTRA_TEST_BACKEND_JSON = "test_backend_json"
         private const val CHANNEL_ID = "voice_input"
         private const val NOTIF_ID = 0x7e01

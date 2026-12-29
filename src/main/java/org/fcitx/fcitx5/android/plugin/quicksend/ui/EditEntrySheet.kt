@@ -77,16 +77,20 @@ fun EditEntrySheet(entry: QuickSendEntry?, onDismiss: () -> Unit) {
     var textInput by remember { mutableStateOf("") }
     var showKeyPicker by remember { mutableStateOf(false) }
     var showDelayPicker by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
 
     fun close() {
         scope.launch { sheetState.hide() }.invokeOnCompletion { onDismiss() }
     }
 
     fun doSave() {
+        if (saving) return
         if (segments.isEmpty()) {
             Toast.makeText(context, R.string.segments_empty, Toast.LENGTH_SHORT).show()
             return
         }
+        saving = true
+        val appContext = context.applicationContext
         val lbl = label.trim()
         val snapshot = segments.toList()
         val id = entry?.id ?: 0L
@@ -100,7 +104,7 @@ fun EditEntrySheet(entry: QuickSendEntry?, onDismiss: () -> Unit) {
             }
             Handler(Looper.getMainLooper()).post {
                 Toast.makeText(
-                    context,
+                    appContext,
                     if (ok) R.string.saved else R.string.max_entries_reached,
                     Toast.LENGTH_SHORT
                 ).show()
@@ -151,7 +155,7 @@ fun EditEntrySheet(entry: QuickSendEntry?, onDismiss: () -> Unit) {
             ) {
                 segments.forEachIndexed { index, seg ->
                     SegmentChip(seg) {
-                        segments.removeAt(index)
+                        if (index in segments.indices) segments.removeAt(index)
                     }
                 }
             }

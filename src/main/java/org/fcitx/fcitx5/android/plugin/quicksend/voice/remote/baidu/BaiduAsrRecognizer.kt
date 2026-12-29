@@ -5,7 +5,6 @@
 package org.fcitx.fcitx5.android.plugin.quicksend.voice.remote.baidu
 
 import okhttp3.Request
-import okhttp3.Response
 import okhttp3.WebSocket
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.ErrorKind
 import org.fcitx.fcitx5.android.plugin.quicksend.voice.RecognitionEvent
@@ -53,13 +52,16 @@ class BaiduAsrRecognizer(private val config: BaiduAsrBackend) :
     /** 客户端唯一标识（统计 UV 用，自动生成 UUID 去横线）。 */
     private val cuid: String = UUID.randomUUID().toString().replace("-", "")
 
-    override fun buildRequest(): Request {
-        require(config.url.isNotBlank()) { "baidu url is empty" }
+    override suspend fun buildRequest(): Request {
+        val baseUrl = config.url.trim()
+        require(baseUrl.isNotBlank()) { "baidu url is empty" }
         require(config.appId.isNotBlank()) { "baidu appId is empty" }
+        require(config.appId.toIntOrNull() != null) { "baidu appId must be integer" }
         require(config.appKey.isNotBlank()) { "baidu appKey is empty" }
         val sn = cuid // sn 用于日志追踪，UUID 即可
-        val wsUrl = "${config.url}?sn=$sn"
-        VoiceLog.i(tag, "wss to ${config.url.takeMasked()}... pid=${config.devPid} appId=${config.appId.takeMasked()}")
+        val sep = if ('?' in baseUrl) '&' else '?'
+        val wsUrl = "$baseUrl${sep}sn=$sn"
+        VoiceLog.i(tag, "wss to ${baseUrl.takeMasked()}... pid=${config.devPid} appId=${config.appId.takeMasked()}")
         return Request.Builder().url(wsUrl).build()
     }
 
@@ -67,7 +69,7 @@ class BaiduAsrRecognizer(private val config: BaiduAsrBackend) :
         val startMsg = JSONObject().apply {
             put("type", "START")
             put("data", JSONObject().apply {
-                put("appid", config.appId.toIntOrNull() ?: throw IllegalStateException("baidu appId must be integer"))
+                put("appid", config.appId.toInt())
                 put("appkey", config.appKey)
                 put("dev_pid", config.devPid)
                 put("cuid", cuid)
@@ -76,7 +78,7 @@ class BaiduAsrRecognizer(private val config: BaiduAsrBackend) :
             })
         }
         webSocket.send(startMsg.toString())
-        // 百度无显式 "ready"/"listening" 事件 —— START 帧发出后即可开始推流
+        // 百度无显式 "ready"/"listening" 事件 —— onOpen 建连成功后发出 START 帧即可开始推流
         markReady()
     }
 
@@ -130,8 +132,7 @@ class BaiduAsrRecognizer(private val config: BaiduAsrBackend) :
     }
 
     /** WS 升级失败：401 → 鉴权；5xx → 过载。 */
-    override fun classifyFailure(t: Throwable, response: Response?): ErrorKind {
-        val code = response?.code ?: 0
+    override fun classifyFailure(t: Throwable, code: Int, body: String?): ErrorKind {
         return when {
             code == 401 || code == 403 -> ErrorKind.RemoteAuth
             code in 500..599 -> ErrorKind.RemoteOverload

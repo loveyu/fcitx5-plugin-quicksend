@@ -6,24 +6,25 @@ package org.fcitx.fcitx5.android.plugin.quicksend
 
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
- * 插件级通用日志（不再仅限语音子系统）。
+ * 全应用统一的日志基础设施：logcat + 私有文件持久化（自动滚动，单文件上限 2 MB）。
  *
- * - 默认 WARN 级别：W/E 同时写入文件与 logcat；开启「调试日志」后追加 D/I。
- * - 单线程追加写，超 2MB 滚动到 `.old`（保留 1 份历史）；写入异步，不阻塞调用方。
- * - [installCrashHandler] 捕获未处理异常，崩溃栈同步写入日志后继续上抛默认行为，
- *   确保进程被杀也留痕；[init] 写入进程启动标记，便于在日志中定位崩溃前后边界。
- *
- * 路径：`getExternalFilesDir(null)/logs/app.log`（不可得时回落 filesDir）。
- *
- * 既有语音代码经 [org.fcitx.fcitx5.android.plugin.quicksend.voice.VoiceLog] 门面委托到此处。
+ * 级别策略：
+ * - 默认（[debugEnabled] = false）：仅 **WARN / ERROR** 写 logcat 并落盘，同时保留关键生命周期标记。
+ * - 开启调试日志（[debugEnabled] = true）：DEBUG / INFO / WARN / ERROR 全部写 logcat 并落盘。
+ * - 所有落盘与 logcat 内容自动经过 [redactSensitive] 脱敏，过滤 URL 账密、常见密钥/Token Query 与授权头。
  */
 object AppLog {
 
@@ -34,7 +35,18 @@ object AppLog {
 
     private val executor =
         Executors.newSingleThreadExecutor { r -> Thread(r, "app-log").apply { isDaemon = true } }
-    private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+
+    // SimpleDateFormat 非线程安全，按线程隔离避免多线程并发格式化崩溃或时间错乱
+    private val fmtThreadLocal = ThreadLocal.withInitial {
+        SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+    }
+
+    private val urlUserInfoRegex = Regex("""(https?|wss?|socks5?)://[^/\s@]+@""", RegexOption.IGNORE_CASE)
+    private val sensitiveQueryRegex = Regex(
+        """([?&](?:token|access_token|secret|secretid|secretkey|apikey|api_key|appkey|signature|accesskeyid|accesskeysecret|key|password|pass)=)[^&\s"'}\]]+""",
+        RegexOption.IGNORE_CASE
+    )
+    private val authHeaderRegex = Regex("""((?:Authorization|Proxy-Authorization)\s*:\s*(?:Bearer|Basic)\s+)\S+""", RegexOption.IGNORE_CASE)
 
     @Volatile
     private var file: File? = null
@@ -43,11 +55,11 @@ object AppLog {
     private var debugEnabled = false
 
     fun init(context: Context) {
-        file = resolveFile(context)
-        debugEnabled = context
+        val appCtx = context.applicationContext
+        file = resolveFile(appCtx)
+        debugEnabled = appCtx
             .getSharedPreferences(QuickSendPrefs.FILE, Context.MODE_PRIVATE)
             .getBoolean(QuickSendPrefs.LOG_DEBUG_ENABLED, false)
-        // 进程启动标记始终记录，便于在日志中定位崩溃/会话边界
         writeAsyncRaw(
             "I/$TAG: ----- process started " +
                 "(pid=${android.os.Process.myPid()}, debug=$debugEnabled) -----"
@@ -56,14 +68,15 @@ object AppLog {
 
     fun setDebugEnabled(context: Context, enabled: Boolean) {
         debugEnabled = enabled
-        context.getSharedPreferences(QuickSendPrefs.FILE, Context.MODE_PRIVATE)
+        context.applicationContext
+            .getSharedPreferences(QuickSendPrefs.FILE, Context.MODE_PRIVATE)
             .edit().putBoolean(QuickSendPrefs.LOG_DEBUG_ENABLED, enabled).apply()
         writeAsyncRaw("I/$TAG: debug logging ${if (enabled) "enabled" else "disabled"}")
     }
 
     fun isDebugEnabled(): Boolean = debugEnabled
 
-    /** 日志文件绝对路径（用于设置页展示）。 */
+    /** 日志文件绝对路径（应在 IO 线程调用，避免主线程触发目录检查）。 */
     fun path(context: Context): String = resolveFile(context).absolutePath
 
     /** 日志文件（用于分享）；不存在或为空则返回 null。 */
@@ -82,45 +95,83 @@ object AppLog {
         writeAsyncRaw("I/$TAG: log cleared")
     }
 
-    fun d(tag: String, msg: String) = log("D", tag, msg, null) { Log.d(tag, msg) }
-    fun i(tag: String, msg: String) = log("I", tag, msg, null) { Log.i(tag, msg) }
-    fun w(tag: String, msg: String, t: Throwable? = null) = log("W", tag, msg, t) {
-        if (t != null) Log.w(tag, msg, t) else Log.w(tag, msg)
+    /** 清空日志并等待写入队列落盘，避免 UI 紧接读取到清空前旧内容。 */
+    suspend fun clearAndWait(context: Context) = withContext(Dispatchers.IO) {
+        clear(context)
+        val latch = CountDownLatch(1)
+        executor.execute { latch.countDown() }
+        runCatching { latch.await(3, TimeUnit.SECONDS) }
     }
 
-    fun e(tag: String, msg: String, t: Throwable? = null) = log("E", tag, msg, t) {
-        if (t != null) Log.e(tag, msg, t) else Log.e(tag, msg)
+    /** 仅从文件尾部读取最多 [maxBytes] 字节并截取最后 [maxLines] 行，避免整文件读入内存。 */
+    fun readTail(context: Context, maxLines: Int, maxBytes: Int = 64 * 1024): String {
+        val f = file(context) ?: return ""
+        return runCatching {
+            val bytes = RandomAccessFile(f, "r").use { raf ->
+                val len = raf.length()
+                val toRead = minOf(len, maxBytes.toLong()).toInt()
+                if (toRead <= 0) return ""
+                raf.seek(len - toRead)
+                ByteArray(toRead).also { raf.readFully(it) }
+            }
+            val text = String(bytes, Charsets.UTF_8)
+            val lines = text.lineSequence().toList()
+            val trimmed = if (f.length() > maxBytes && lines.size > 1) lines.drop(1) else lines
+            trimmed.takeLast(maxLines).joinToString("\n")
+        }.getOrDefault("")
     }
 
-    /** 安装未捕获异常钩子：同步写入崩溃栈，再交还原默认处理（让进程按正常流程终止）。 */
+    fun d(tag: String, msg: String) = log("D", tag, msg, null)
+    fun i(tag: String, msg: String) = log("I", tag, msg, null)
+    fun w(tag: String, msg: String, t: Throwable? = null) = log("W", tag, msg, t)
+    fun e(tag: String, msg: String, t: Throwable? = null) = log("E", tag, msg, t)
+
+    /** 安装未捕获异常钩子：同步写入崩溃栈，再交还原默认处理。 */
     fun installCrashHandler() {
-        val previous = Thread.getDefaultUncaughtExceptionHandler() ?: return
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             try {
-                val banner = "\n${fmt.format(Date())} E/$TAG: " +
+                val ts = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
+                val trace = redactSensitive(Log.getStackTraceString(throwable))
+                val banner = "\n$ts E/$TAG: " +
                     "===== FATAL: uncaught exception on ${thread.name} =====\n" +
-                    Log.getStackTraceString(throwable) + "\n"
+                    trace + "\n"
                 writeSyncRaw(banner)
             } catch (_: Throwable) {
                 // 崩溃钩子里绝不能再抛
             }
-            previous.uncaughtException(thread, throwable)
+            previous?.uncaughtException(thread, throwable)
         }
     }
 
-    private inline fun log(
-        level: String,
-        tag: String,
-        msg: String,
-        t: Throwable?,
-        logcat: () -> Unit
-    ) {
-        // 未开启调试时，D/I 既不落盘也不进 logcat
+    /** 脱敏 URL 中的 userinfo、常见敏感 query 参数与 Authorization 头。 */
+    internal fun redactSensitive(text: String): String {
+        if (text.isEmpty()) return text
+        var result = urlUserInfoRegex.replace(text, "$1://***@")
+        result = sensitiveQueryRegex.replace(result, "$1***")
+        result = authHeaderRegex.replace(result, "$1***")
+        return result
+    }
+
+    internal fun formatTimestamp(now: Date = Date()): String =
+        (fmtThreadLocal.get() ?: SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)).format(now)
+
+    private fun log(level: String, tag: String, msg: String, t: Throwable?) {
         if (!debugEnabled && (level == "D" || level == "I")) return
-        logcat()
+        val safeMsg = redactSensitive(msg)
+        when (level) {
+            "D" -> Log.d(tag, safeMsg)
+            "I" -> Log.i(tag, safeMsg)
+            "W" -> if (t != null) Log.w(tag, safeMsg, t) else Log.w(tag, safeMsg)
+            "E" -> if (t != null) Log.e(tag, safeMsg, t) else Log.e(tag, safeMsg)
+        }
         val f = file ?: return
-        val trace = t?.let { "\n" + Log.getStackTraceString(it) }.orEmpty()
-        val line = "${fmt.format(Date())} $level/$tag: $msg$trace\n"
+        val line = try {
+            val trace = t?.let { "\n" + redactSensitive(Log.getStackTraceString(it)) }.orEmpty()
+            "${formatTimestamp()} $level/$tag: $safeMsg$trace\n"
+        } catch (_: Throwable) {
+            return
+        }
         executor.execute {
             try {
                 if (f.exists() && f.length() > MAX_BYTES) {
@@ -136,10 +187,13 @@ object AppLog {
         }
     }
 
-    /** 异步写一行（绕过级别过滤），用于启动/清空等关键标记。 */
     private fun writeAsyncRaw(line: String) {
         val f = file ?: return
-        val stamped = "${fmt.format(Date())} $line\n"
+        val stamped = try {
+            "${formatTimestamp()} ${redactSensitive(line)}\n"
+        } catch (_: Throwable) {
+            return
+        }
         executor.execute {
             try {
                 FileOutputStream(f, true).use { it.write(stamped.toByteArray()) }
@@ -148,7 +202,6 @@ object AppLog {
         }
     }
 
-    /** 同步写一行（绕过级别过滤 + 绕过队列），用于崩溃钩子，保证进程退出前落盘。 */
     private fun writeSyncRaw(line: String) {
         val f = file ?: return
         try {
@@ -157,8 +210,7 @@ object AppLog {
         }
     }
 
-    private fun resolveFile(context: Context): File {
-        val base = context.getExternalFilesDir(null) ?: context.filesDir
-        return File(File(base, DIR_NAME).apply { mkdirs() }, FILE_NAME)
-    }
+    // 统一落盘到应用内部私有目录 filesDir/logs，避免外部存储被第三方读取；FileProvider 已配置 files-path。
+    private fun resolveFile(context: Context): File =
+        File(File(context.applicationContext.filesDir, DIR_NAME).apply { mkdirs() }, FILE_NAME)
 }
